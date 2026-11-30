@@ -213,7 +213,15 @@ object TorRichChatCodec {
             val json = JSONObject(String(Base64.decode(b64, Base64.NO_WRAP), Charsets.UTF_8))
             val action = json.optString("a", "")
             val targetId = json.optString("id", "")
-            if (action !in setOf("react", "edit", "delete", "shred_receipt") || targetId.isBlank()) {
+            if (action !in setOf(
+                    "react",
+                    "edit",
+                    "delete",
+                    "shred_receipt",
+                    "profile_request",
+                    "disappearing_timer"
+                ) || targetId.isBlank()
+            ) {
                 return null
             }
             DirectControlEvent(

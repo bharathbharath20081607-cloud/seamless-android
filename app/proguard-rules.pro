@@ -87,3 +87,15 @@
 # ===== WebRTC (keep native JNI callbacks & package-private hardware encoder factory) =====
 -keep class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
+
+# ===== Tor P2P Gson Models, Briar OnionWrapper & Embedded Mailbox =====
+-keep class com.seamless.android.net.OnionContactManager$OnionContact { *; }
+-keep class com.seamless.android.net.TorContactTrustState { *; }
+-keep class com.seamless.android.net.OnionMessageQueue$** { *; }
+-keep class com.seamless.android.net.TorGroupMessaging$** { *; }
+-keep class com.seamless.android.net.ChronoDagGroupSync$** { *; }
+-keep class com.seamless.android.net.TorAttachmentTransfer$** { *; }
+-keep class org.briarproject.** { *; }
+-dontwarn org.briarproject.**
+-keep class fi.iki.elonen.** { *; }
+-dontwarn fi.iki.elonen.**

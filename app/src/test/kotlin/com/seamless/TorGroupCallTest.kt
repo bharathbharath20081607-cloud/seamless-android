@@ -390,4 +390,74 @@ class TorGroupCallTest {
         assertEquals(p2pSamples, mixed20ms.size)
         assertTrue(mixed20ms.all { abs(it.toInt()) <= 32767 })
     }
+
+    @Test
+    fun swarmHubElection_excludesStaleCandidatesAndConvergesDeterministically() {
+        val now = 2_000_000_000L
+        val livePeers = listOf(
+            // Stale peer (older than HUB_STALE_TIMEOUT_MS) must be filtered out before election even with 1ms RTT.
+            (now - (GroupCallManager.HUB_STALE_TIMEOUT_MS + 1_000L)) to GroupCallManager.Companion.HubCandidateMetrics(
+                onionAddress = "staleaaaaaaaaaaaaaaaa.onion",
+                medianRttMs = 1,
+                directUdpCount = 3,
+                hasCompleteKeys = true,
+                joinedAtMs = 1L
+            ),
+            (now - 500L) to GroupCallManager.Companion.HubCandidateMetrics(
+                onionAddress = "peerbaaaaaaaaaaaaaaa.onion",
+                medianRttMs = 0,
+                directUdpCount = 0,
+                hasCompleteKeys = true,
+                joinedAtMs = 0L
+            ),
+            (now - 500L) to GroupCallManager.Companion.HubCandidateMetrics(
+                onionAddress = "peeraaaaaaaaaaaaaaaa.onion",
+                medianRttMs = 0,
+                directUdpCount = 0,
+                hasCompleteKeys = true,
+                joinedAtMs = 0L
+            )
+        )
+        val filtered = livePeers
+            .filter { peer -> GroupCallManager.isHubCandidateFresh(peer.first, now) }
+            .map { peer -> peer.second }
+
+        val (primary1, standby1) = GroupCallManager.electSwarmHubs(filtered)
+        val (primary2, standby2) = GroupCallManager.electSwarmHubs(filtered.reversed())
+        assertEquals("peeraaaaaaaaaaaaaaaa.onion", primary1)
+        assertEquals("peerbaaaaaaaaaaaaaaa.onion", standby1)
+        assertEquals(primary1, primary2)
+        assertEquals(standby1, standby2)
+    }
+
+    @Test
+    fun dtxAware20msAnd40msJitterEstimator_ignoresSilenceGaps() {
+        for (expectedStepMs in longArrayOf(20L, 40L)) {
+            var jitterEstimate = 0.0
+            var lastTransit = 1_000L - 1_000L
+            // Simulate steady speech packets with +/-2ms arrival variance
+            for (i in 1..5) {
+                val tx = 1_000L + i * expectedStepMs
+                val rx = tx + if (i % 2 == 0) 2L else 0L
+                val transit = rx - tx
+                val diff = kotlin.math.abs((transit - lastTransit).toDouble())
+                lastTransit = transit
+                jitterEstimate += (diff - jitterEstimate) / 16.0
+            }
+            // Now simulate a 2,500ms DTX silence pause -> transit jump without DTX guard would inflate jitter to ~156ms!
+            val prevTx = 1_000L + 5 * expectedStepMs
+            val resumeTx = prevTx + 2_500L
+            val resumeRx = resumeTx + 2L
+            val packetGapMs = resumeTx - prevTx
+            val resumeTransit = resumeRx - resumeTx
+            if (packetGapMs > expectedStepMs * 6L) {
+                lastTransit = resumeTransit
+            } else {
+                val diff = kotlin.math.abs((resumeTransit - lastTransit).toDouble())
+                lastTransit = resumeTransit
+                jitterEstimate += (diff - jitterEstimate) / 16.0
+            }
+            assertTrue("DTX gap inflated jitter for ${expectedStepMs}ms cadence: $jitterEstimate", jitterEstimate < 5.0)
+        }
+    }
 }

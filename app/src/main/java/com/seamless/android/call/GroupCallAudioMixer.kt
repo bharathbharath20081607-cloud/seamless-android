@@ -161,6 +161,7 @@ class GroupCallAudioMixer(
         @Volatile var smoothedJitterMs: Double = 0.0
 
         private var lastArrivalNs = 0L
+        private var lastEnqueuedSeq = Long.MIN_VALUE
         private var lastPlayedSeq = Long.MIN_VALUE
         private var jitterPrimed = false
         private var consecutivePlc = 0
@@ -205,12 +206,14 @@ class GroupCallAudioMixer(
             if (played != Long.MIN_VALUE && seq <= played) return
 
             val nowNs = SystemClock.elapsedRealtimeNanos()
-            if (lastArrivalNs != 0L) {
+            val expectedFrameMs = if (isDirectP2p) P2P_FRAME_DURATION_MS.toDouble() else FRAME_DURATION_MS.toDouble()
+            if (lastArrivalNs != 0L && lastEnqueuedSeq != Long.MIN_VALUE && seq == lastEnqueuedSeq + 1L) {
                 val deltaMs = (nowNs - lastArrivalNs) / 1_000_000.0
-                val deviation = abs(deltaMs - FRAME_DURATION_MS)
+                val deviation = abs(deltaMs - expectedFrameMs)
                 smoothedJitterMs = smoothedJitterMs + (deviation - smoothedJitterMs) / 16.0
             }
             lastArrivalNs = nowNs
+            lastEnqueuedSeq = seq
 
             jitterQueue.offer(QueuedPeerAudio(seq, timestampMs, payload))
             while (jitterQueue.size > MAX_JITTER_QUEUE_FRAMES) {
@@ -348,6 +351,7 @@ class GroupCallAudioMixer(
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
+    private val focusDucked = AtomicBoolean(false)
     private val speakerphone = AtomicBoolean(true)
     private val lowLatencyDirectMode = AtomicBoolean(false)
     private val outboundSequence = AtomicLong(0L)
@@ -356,7 +360,19 @@ class GroupCallAudioMixer(
     private var previousSpeakerphone = false
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { }
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> focusDucked.set(true)
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                focusDucked.set(false)
+                if (running.get()) {
+                    runCatching { audioManager.mode = AudioManager.MODE_IN_COMMUNICATION }
+                    setAudioRoute(_audioRoute.value)
+                }
+            }
+        }
+    }
 
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
@@ -531,7 +547,11 @@ class GroupCallAudioMixer(
                     if (r <= 0) break
                     readTotal += r
                 }
-                if (!running.get() || readTotal < P2P_SAMPLES_PER_FRAME) continue
+                if (!running.get()) break
+                if (readTotal < P2P_SAMPLES_PER_FRAME) {
+                    try { Thread.sleep(8L) } catch (_: InterruptedException) { break }
+                    continue
+                }
 
                 val activeBuf: ShortArray
                 val activeCount: Int
@@ -557,7 +577,7 @@ class GroupCallAudioMixer(
                     DTX_HEARTBEAT_INTERVAL_FRAMES
                 }
 
-                if (muted.get()) {
+                if (muted.get() || focusDucked.get()) {
                     _localVoiceLevel.value = 0f
                     hangoverRemaining = 0
                     ticksSinceSid++
@@ -693,14 +713,33 @@ class GroupCallAudioMixer(
                     AudioRoute.SPEAKER -> listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
                     AudioRoute.EARPIECE -> listOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
                 }
-                val device = audioManager.availableCommunicationDevices.firstOrNull { it.type in targetType }
+                val device = audioManager.availableCommunicationDevices.firstOrNull {
+                    it.type in targetType && (route != AudioRoute.BLUETOOTH || hasBluetoothConnectPermission())
+                }
                 if (device != null) {
-                    audioManager.setCommunicationDevice(device)
+                    val ok = audioManager.setCommunicationDevice(device)
+                    if (!ok) {
+                        audioManager.clearCommunicationDevice()
+                        audioManager.isSpeakerphoneOn = (route == AudioRoute.SPEAKER)
+                    }
                 } else {
+                    audioManager.clearCommunicationDevice()
                     audioManager.isSpeakerphoneOn = (route == AudioRoute.SPEAKER)
                 }
             } else {
-                audioManager.isSpeakerphoneOn = (route == AudioRoute.SPEAKER)
+                if (route == AudioRoute.BLUETOOTH && hasBluetoothConnectPermission()) {
+                    audioManager.isSpeakerphoneOn = false
+                    audioManager.isBluetoothScoOn = true
+                    audioManager.startBluetoothSco()
+                } else {
+                    runCatching {
+                        if (audioManager.isBluetoothScoOn) {
+                            audioManager.stopBluetoothSco()
+                            audioManager.isBluetoothScoOn = false
+                        }
+                    }
+                    audioManager.isSpeakerphoneOn = (route == AudioRoute.SPEAKER)
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Audio route switch failed: ${e.message}")
@@ -722,20 +761,53 @@ class GroupCallAudioMixer(
         return next
     }
 
+    private fun hasBluetoothConnectPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    @Suppress("MissingPermission")
+    fun getConnectedBluetoothName(): String? {
+        if (!hasBluetoothConnectPermission()) return null
+        return runCatching {
+            val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.availableCommunicationDevices
+            } else {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+            }
+            devices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            }?.productName?.toString()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     private fun refreshAvailableRoutes(): Set<AudioRoute> {
-        val set = linkedSetOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER)
+        val set = linkedSetOf(AudioRoute.SPEAKER)
+        var hasEarpiece = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val outs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val outs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.availableCommunicationDevices
+            } else {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+            }
             for (d in outs) {
                 when (d.type) {
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> hasEarpiece = true
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                    AudioDeviceInfo.TYPE_BLE_HEADSET,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> set.add(AudioRoute.BLUETOOTH)
+                    AudioDeviceInfo.TYPE_BLE_HEADSET -> {
+                        if (hasBluetoothConnectPermission()) set.add(AudioRoute.BLUETOOTH)
+                    }
                     AudioDeviceInfo.TYPE_WIRED_HEADSET,
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                     AudioDeviceInfo.TYPE_USB_HEADSET -> set.add(AudioRoute.WIRED_HEADSET)
                 }
             }
+        }
+        if (hasEarpiece || set.size == 1) {
+            set.add(AudioRoute.EARPIECE)
         }
         _availableRoutes.value = set
         return set
@@ -844,6 +916,7 @@ class GroupCallAudioMixer(
         }
     }
 
+    @Synchronized
     private fun updateProximityLock(route: AudioRoute) {
         if (route != AudioRoute.EARPIECE) {
             releaseProximityLock()
@@ -854,7 +927,7 @@ class GroupCallAudioMixer(
                 val lock = proximityWakeLock ?: powerManager.newWakeLock(
                     PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
                     "Seamless:GroupCallProximity"
-                ).also { proximityWakeLock = it }
+                ).apply { setReferenceCounted(false) }.also { proximityWakeLock = it }
                 if (!lock.isHeld) {
                     lock.acquire(60 * 60 * 1000L)
                 }
@@ -862,6 +935,7 @@ class GroupCallAudioMixer(
         } catch (_: Exception) {}
     }
 
+    @Synchronized
     private fun releaseProximityLock() {
         try {
             proximityWakeLock?.let { if (it.isHeld) it.release() }
@@ -871,16 +945,20 @@ class GroupCallAudioMixer(
 
     fun stop() {
         running.set(false)
-        captureThread?.interrupt()
-        mixerThread?.interrupt()
+        val cap = captureThread
+        val mix = mixerThread
         captureThread = null
         mixerThread = null
+        cap?.interrupt()
+        mix?.interrupt()
+        runCatching { audioRecord?.stop() }
+        runCatching { cap?.join(350L) }
+        runCatching { mix?.join(350L) }
 
         runCatching { hardwareAec?.release() }; hardwareAec = null
         runCatching { hardwareNs?.release() }; hardwareNs = null
         runCatching { hardwareAgc?.release() }; hardwareAgc = null
 
-        runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
 

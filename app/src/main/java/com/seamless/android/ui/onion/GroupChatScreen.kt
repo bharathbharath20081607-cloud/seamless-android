@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Videocam
@@ -91,6 +94,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -105,13 +109,18 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -123,6 +132,7 @@ import com.seamless.android.data.AppDatabase
 import com.seamless.android.data.GroupMemberEntity
 import com.seamless.android.data.GroupMessageEntity
 import com.seamless.android.data.PrivateGroupEntity
+import kotlin.math.roundToInt
 import com.seamless.android.net.OnionContactManager
 import com.seamless.android.net.TorAttachmentTransfer
 import com.seamless.android.net.TorContactTrustState
@@ -181,6 +191,13 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
     val groupEpochs by groupService.groupEpochFlow.collectAsState()
     val groupAdminsMap by groupService.groupAdminsFlow.collectAsState()
     val disappearingTtls by groupService.disappearingTtlFlow.collectAsState()
+    val groupAvatars by groupService.groupAvatarsFlow.collectAsState()
+    val allContacts by contactManager.contactsFlow.collectAsState()
+    val contactsByCanonical = remember(allContacts) {
+        allContacts.associateBy {
+            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress)
+        }
+    }
 
     val listState = rememberLazyListState()
     var text by remember(group.groupId) { mutableStateOf("") }
@@ -189,7 +206,13 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
     var editDraft by remember(group.groupId) { mutableStateOf("") }
     var deleteConfirmMessage by remember(group.groupId) { mutableStateOf<GroupMessageEntity?>(null) }
     var actionTargetMessage by remember(group.groupId) { mutableStateOf<GroupMessageEntity?>(null) }
+    var forwardingMessage by remember(group.groupId) { mutableStateOf<GroupMessageEntity?>(null) }
     var fullscreenPhotoPath by remember(group.groupId) { mutableStateOf<String?>(null) }
+    var showGroupPhotoViewer by remember(group.groupId) { mutableStateOf(false) }
+    var quickViewSender by remember(group.groupId) {
+        mutableStateOf<Pair<ProfilePreviewSpec, OnionContactManager.OnionContact?>?>(null)
+    }
+    var fullscreenSenderSpec by remember(group.groupId) { mutableStateOf<ProfilePreviewSpec?>(null) }
     var isSendingMedia by remember(group.groupId) { mutableStateOf(false) }
     var emojiEffectText by remember(group.groupId) { mutableStateOf("") }
     var emojiEffectToken by remember(group.groupId) { mutableIntStateOf(0) }
@@ -313,14 +336,19 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
             isSendingMedia = true
             try {
                 val prepared = withContext(Dispatchers.IO) { prepareOptimizedImageForTor(context, uri) }
-                if (prepared == null) Toast.makeText(context, "Could not prepare this image", Toast.LENGTH_SHORT).show()
-                else groupService.sendGroupAttachment(
+                if (prepared == null) {
+                    if (useViewOnce) burnOnReadArmed = true
+                    Toast.makeText(context, "Could not prepare this image", Toast.LENGTH_SHORT).show()
+                } else groupService.sendGroupAttachment(
                     groupId = group.groupId,
                     bytes = prepared.bytes,
                     mimeType = prepared.mimeType,
                     viewOnce = useViewOnce,
                     previewBytes = if (useViewOnce) null else prepared.previewBytes
-                ).onFailure { Toast.makeText(context, it.message ?: "Unable to queue photo", Toast.LENGTH_SHORT).show() }
+                ).onFailure {
+                    if (useViewOnce) burnOnReadArmed = true
+                    Toast.makeText(context, it.message ?: "Unable to queue photo", Toast.LENGTH_SHORT).show()
+                }
             } finally { isSendingMedia = false }
         }
     }
@@ -334,6 +362,7 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
             try {
                 val stagedResult = withContext(Dispatchers.IO) { PdfDocumentTools.stageUriForTor(context, uri) }
                 stagedResult.onFailure { err ->
+                    if (useViewOnce) burnOnReadArmed = true
                     Toast.makeText(context, err.message ?: "Unable to read video", Toast.LENGTH_SHORT).show()
                 }.onSuccess { staged ->
                     try {
@@ -346,7 +375,10 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                             sha256Hex = staged.sha256Hex,
                             viewOnce = useViewOnce,
                             previewBytes = if (useViewOnce) null else staged.coverPreviewBytes
-                        ).onFailure { Toast.makeText(context, it.message ?: "Unable to queue video", Toast.LENGTH_SHORT).show() }
+                        ).onFailure {
+                            if (useViewOnce) burnOnReadArmed = true
+                            Toast.makeText(context, it.message ?: "Unable to queue video", Toast.LENGTH_SHORT).show()
+                        }
                     } finally {
                         runCatching { staged.file.delete() }
                     }
@@ -364,6 +396,7 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
             try {
                 val stagedResult = withContext(Dispatchers.IO) { PdfDocumentTools.stageUriForTor(context, uri) }
                 stagedResult.onFailure { err ->
+                    if (useViewOnce) burnOnReadArmed = true
                     Toast.makeText(context, err.message ?: "Unable to read file", Toast.LENGTH_SHORT).show()
                 }.onSuccess { staged ->
                     if (staged.isPdf && !staged.isPasswordProtected && staged.pageCount > 0) {
@@ -380,7 +413,10 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                                 sha256Hex = staged.sha256Hex,
                                 viewOnce = useViewOnce,
                                 previewBytes = if (useViewOnce) null else staged.coverPreviewBytes
-                            ).onFailure { Toast.makeText(context, it.message ?: "Unable to queue file", Toast.LENGTH_SHORT).show() }
+                            ).onFailure {
+                                if (useViewOnce) burnOnReadArmed = true
+                                Toast.makeText(context, it.message ?: "Unable to queue file", Toast.LENGTH_SHORT).show()
+                            }
                         } finally {
                             runCatching { staged.file.delete() }
                         }
@@ -465,13 +501,20 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                     text = outgoing,
                     replyToId = replyId,
                     burnOnRead = useBurn
-                ).onFailure { Toast.makeText(context, it.message ?: "Unable to queue message", Toast.LENGTH_SHORT).show() }
+                ).onFailure {
+                    if (useBurn) burnOnReadArmed = true
+                    Toast.makeText(context, it.message ?: "Unable to queue message", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
 
     androidx.activity.compose.BackHandler {
         when {
+            fullscreenSenderSpec != null -> fullscreenSenderSpec = null
+            quickViewSender != null -> quickViewSender = null
+            showGroupPhotoViewer -> showGroupPhotoViewer = false
+            forwardingMessage != null -> forwardingMessage = null
             activeVideoTarget != null -> activeVideoTarget = null
             activePdfTarget != null -> activePdfTarget = null
             pendingPdfStudioDoc != null -> {
@@ -501,7 +544,13 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.clickable { showInfo = true }
                         ) {
-                            GroupAvatar(current.name, size = 40.dp, onlineCount = onlineMemberCount)
+                            GroupAvatar(
+                                name = current.name,
+                                size = 40.dp,
+                                onlineCount = onlineMemberCount,
+                                avatarPath = groupAvatars[current.groupId],
+                                onClick = { showGroupPhotoViewer = true }
+                            )
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(
@@ -610,6 +659,7 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                                     durationMs = durationMs,
                                     viewOnce = useViewOnce
                                 ).onFailure {
+                                    if (useViewOnce) burnOnReadArmed = true
                                     Toast.makeText(context, it.message ?: "Unable to queue voice note", Toast.LENGTH_SHORT).show()
                                 }
                             } finally { isSendingMedia = false }
@@ -790,6 +840,8 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                                         Spacer(Modifier.height(6.dp))
                                     }
                                     val cleanMsgBody = TorGroupMessaging.parseMessageContent(message.text).body
+                                    val senderCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(message.senderOnionAddress)
+                                    val senderContact = if (message.isFromMe) null else contactsByCanonical[senderCanon]
                                     GroupMessageBubble(
                                         message = message,
                                         showName = showName,
@@ -804,6 +856,20 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                                         deliveryProgress = deliveryProgressMap[message.id] ?: groupService.deliveryProgress(message.id),
                                         transferProgress = attachmentProgressMap[message.id],
                                         reactions = reactionsMap[message.id].orEmpty(),
+                                        senderContact = senderContact,
+                                        onSenderAvatarClick = {
+                                            val senderOnline = senderContact != null && connectedPeers.any {
+                                                OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == senderCanon
+                                            }
+                                            quickViewSender = ProfilePreviewSpec(
+                                                title = senderContact?.nickname ?: message.senderNickname,
+                                                subtitle = if (senderOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
+                                                avatarPath = senderContact?.avatarPath,
+                                                avatarId = senderContact?.avatarId ?: "aurora",
+                                                online = senderOnline
+                                            ) to senderContact
+                                        },
+                                        onSwipeToReply = { replyingTo = message },
                                         onLongPress = { actionTargetMessage = message },
                                         onQuotedMessageClick = { targetId ->
                                             val idx = displayedMessages.indexOfFirst { it.id == targetId }
@@ -907,9 +973,17 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
         val isBurned = target.id in burnedIds || cleanBody == TorRichChatCodec.BURNED_CAPSULE_TEXT
         val isViewOnce = TorRichChatCodec.isUnburnedSecretText(target.text) ||
             (TorRichChatCodec.parseAttachmentDescriptor(target.text)?.viewOnce == true)
+        val targetDescriptor = TorRichChatCodec.parseAttachmentDescriptor(target.text)
+        val cleanCopyText = TorRichChatCodec.friendlyPreviewText(target.text, target.attachmentMimeType).trim()
         val canEdit = target.isFromMe && target.attachmentPath == null && !isDeleted && !isBurned && !isViewOnce
         val canDelete = !isDeleted && (target.isFromMe || isLocalAdmin)
-        val canCopy = !isDeleted && !isBurned && !isViewOnce
+        val canCopy = !isDeleted && !isBurned && !isViewOnce &&
+            targetDescriptor == null &&
+            target.attachmentPath == null &&
+            cleanCopyText.isNotEmpty()
+        val canForward = !isDeleted && !isBurned && !isViewOnce &&
+            !TorAttachmentTransfer.isTemporaryAttachmentPath(target.attachmentPath) &&
+            (target.attachmentPath == null || File(target.attachmentPath).exists())
         MessageActionSheet(
             onDismiss = { actionTargetMessage = null },
             onReact = if (!isDeleted) { emoji ->
@@ -925,10 +999,15 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
             onCopy = if (canCopy) {
                 {
                     actionTargetMessage = null
-                    val clean = TorRichChatCodec.friendlyPreviewText(target.text, target.attachmentMimeType)
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Group message", clean))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Group message", cleanCopyText))
                     Toast.makeText(context, "Message copied", Toast.LENGTH_SHORT).show()
+                }
+            } else null,
+            onForward = if (canForward) {
+                {
+                    actionTargetMessage = null
+                    forwardingMessage = target
                 }
             } else null,
             onEdit = if (canEdit) {
@@ -954,6 +1033,61 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                     }
                 }
             } else null
+        )
+    }
+
+    forwardingMessage?.let { target ->
+        ForwardTargetSheet(
+            contacts = allContacts,
+            groups = allGroups,
+            groupAvatars = groupAvatars,
+            onDismiss = { forwardingMessage = null },
+            onForward = { targetContactIds, targetGroupIds ->
+                forwardingMessage = null
+                val totalTargets = targetContactIds.size + targetGroupIds.size
+                scope.launch {
+                    val file = target.attachmentPath?.let(::File)?.takeIf { it.exists() }
+                    val descriptor = TorRichChatCodec.parseAttachmentDescriptor(target.text)
+                    val bodyText = TorGroupMessaging.parseMessageContent(target.text).body
+                    var sentCount = 0
+                    targetContactIds.forEach { destId ->
+                        val res = if (file != null) {
+                            messagingService.sendAttachmentFromFile(
+                                contactId = destId,
+                                sourceFile = file,
+                                mimeType = target.attachmentMimeType ?: "application/octet-stream",
+                                fileName = descriptor?.fileName ?: file.name,
+                                durationMs = descriptor?.durationMs ?: 0,
+                                pageCount = descriptor?.pageCount ?: 0,
+                                keepSourceFile = true
+                            )
+                        } else {
+                            messagingService.sendMessage(contactId = destId, text = bodyText)
+                        }
+                        if (res.isSuccess) sentCount++
+                    }
+                    targetGroupIds.forEach { grpId ->
+                        val res = if (file != null) {
+                            groupService.sendGroupAttachmentFromFile(
+                                groupId = grpId,
+                                sourceFile = file,
+                                mimeType = target.attachmentMimeType ?: "application/octet-stream",
+                                fileName = descriptor?.fileName ?: file.name,
+                                durationMs = descriptor?.durationMs ?: 0,
+                                pageCount = descriptor?.pageCount ?: 0
+                            )
+                        } else {
+                            groupService.sendGroupMessage(groupId = grpId, text = bodyText)
+                        }
+                        if (res.isSuccess) sentCount++
+                    }
+                    Toast.makeText(
+                        context,
+                        if (sentCount > 0) "Forwarded to $sentCount/$totalTargets chat(s)" else "Forward failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         )
     }
 
@@ -1021,7 +1155,67 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
     }
 
     fullscreenPhotoPath?.let { path ->
-        FullscreenPhotoDialog(path = path, onDismiss = { fullscreenPhotoPath = null })
+        FullscreenPhotoDialog(
+            path = path,
+            onDismiss = { fullscreenPhotoPath = null },
+            onSave = {
+                scope.launch {
+                    savePhotoToGallery(context, File(path), "image/jpeg")
+                        .onSuccess { Toast.makeText(context, "Saved photo to gallery", Toast.LENGTH_SHORT).show() }
+                        .onFailure { Toast.makeText(context, it.message ?: "Could not save photo", Toast.LENGTH_SHORT).show() }
+                }
+            }
+        )
+    }
+
+    if (showGroupPhotoViewer) {
+        FullscreenProfilePhotoViewer(
+            title = current.name,
+            subtitle = "${members.size} member${if (members.size == 1) "" else "s"} · End-to-End Encrypted",
+            avatarPath = groupAvatars[current.groupId],
+            avatarId = "aurora",
+            onDismiss = { showGroupPhotoViewer = false }
+        )
+    }
+
+    quickViewSender?.let { (spec, senderContact) ->
+        WhatsAppProfileQuickDialog(
+            spec = spec,
+            onDismiss = { quickViewSender = null },
+            onExpandFullscreen = {
+                quickViewSender = null
+                fullscreenSenderSpec = spec
+            },
+            onMessageClick = { quickViewSender = null },
+            onVoiceCallClick = {
+                quickViewSender = null
+                if (senderContact != null) {
+                    com.seamless.android.call.SeamlessCallManager.getInstance(context)
+                        .startOutgoingCall(senderContact, isVideoCall = false)
+                } else {
+                    Toast.makeText(context, "Add contact directly for 1-to-1 calling", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onVideoCallClick = {
+                quickViewSender = null
+                if (senderContact != null) {
+                    com.seamless.android.call.SeamlessCallManager.getInstance(context)
+                        .startOutgoingCall(senderContact, isVideoCall = true)
+                } else {
+                    Toast.makeText(context, "Add contact directly for 1-to-1 calling", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+
+    fullscreenSenderSpec?.let { spec ->
+        FullscreenProfilePhotoViewer(
+            title = spec.title,
+            subtitle = spec.subtitle,
+            avatarPath = spec.avatarPath,
+            avatarId = spec.avatarId,
+            onDismiss = { fullscreenSenderSpec = null }
+        )
     }
 
     if (showInfo) {
@@ -1243,6 +1437,9 @@ private fun GroupMessageBubble(
     deliveryProgress: Pair<Int, Int>?,
     transferProgress: TorAttachmentTransfer.TransferProgress? = null,
     reactions: Map<String, String>,
+    senderContact: OnionContactManager.OnionContact? = null,
+    onSenderAvatarClick: () -> Unit = {},
+    onSwipeToReply: () -> Unit = {},
     onLongPress: () -> Unit,
     onQuotedMessageClick: (String) -> Unit,
     onPhotoClick: (String) -> Unit,
@@ -1283,6 +1480,12 @@ private fun GroupMessageBubble(
     LaunchedEffect(message.id) { appeared = true }
     val alpha by animateFloatAsState(if (appeared) 1f else 0f, tween(160), label = "group_bubble_alpha")
     val translateY by animateFloatAsState(if (appeared) 0f else 12f, tween(200), label = "group_bubble_offset")
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val swipeThresholdPx = remember(density) { with(density) { 52.dp.toPx() } }
+    val swipeMaxPx = remember(density) { with(density) { 74.dp.toPx() } }
+    var swipeDragPx by remember(message.id) { mutableFloatStateOf(0f) }
+    var swipeTriggeredHaptic by remember(message.id) { mutableStateOf(false) }
 
     @Composable
     fun GroupTimestampCluster() {
@@ -1326,7 +1529,40 @@ private fun GroupMessageBubble(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 1.dp),
+            .padding(vertical = 1.dp)
+            .then(
+                if (!isDeleted && !isBurned) {
+                    Modifier.pointerInput(message.id) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                if (abs(swipeDragPx) >= swipeThresholdPx) {
+                                    onSwipeToReply()
+                                }
+                                swipeDragPx = 0f
+                                swipeTriggeredHaptic = false
+                            },
+                            onDragCancel = {
+                                swipeDragPx = 0f
+                                swipeTriggeredHaptic = false
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                val next = if (outgoing) {
+                                    (swipeDragPx + dragAmount).coerceIn(-swipeMaxPx, 0f)
+                                } else {
+                                    (swipeDragPx + dragAmount).coerceIn(0f, swipeMaxPx)
+                                }
+                                swipeDragPx = next
+                                if (!swipeTriggeredHaptic && abs(next) >= swipeThresholdPx) {
+                                    swipeTriggeredHaptic = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            }
+                        )
+                    }
+                } else Modifier
+            )
+            .offset { IntOffset(swipeDragPx.roundToInt(), 0) }
+            .padding(horizontal = 14.dp),
         horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start
     ) {
         Box(
@@ -1363,16 +1599,20 @@ private fun GroupMessageBubble(
                     modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp)
                 ) {
                     if (showName) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(senderColor(message.senderOnionAddress))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable(onClick = onSenderAvatarClick)
+                        ) {
+                            OnionAvatar(
+                                label = senderContact?.nickname ?: message.senderNickname,
+                                online = false,
+                                avatarId = senderContact?.avatarId ?: "aurora",
+                                size = 22.dp,
+                                avatarPath = senderContact?.avatarPath
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(7.dp))
                             Text(
-                                message.senderNickname,
+                                senderContact?.nickname ?: message.senderNickname,
                                 color = senderColor(message.senderOnionAddress),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -1458,7 +1698,8 @@ private fun GroupMessageBubble(
                             OnionVoiceNoteCard(
                                 filePath = message.attachmentPath,
                                 durationMsHint = descriptor.durationMs,
-                                outgoing = outgoing
+                                outgoing = outgoing,
+                                transferProgress = transferProgress?.fraction
                             )
                         }
                         descriptor?.kind == "video" -> {
@@ -1686,6 +1927,7 @@ private fun MessageActionSheet(
     onReact: ((String) -> Unit)?,
     onReply: () -> Unit,
     onCopy: (() -> Unit)?,
+    onForward: (() -> Unit)? = null,
     onEdit: (() -> Unit)?,
     onDelete: (() -> Unit)?,
     onRetry: (() -> Unit)?
@@ -1733,6 +1975,9 @@ private fun MessageActionSheet(
                 if (onCopy != null) {
                     ActionPill("Copy", Icons.Default.ContentCopy, Modifier.weight(1f), onClick = onCopy)
                 }
+                if (onForward != null) {
+                    ActionPill("Forward", Icons.Default.Share, Modifier.weight(1f), onClick = onForward)
+                }
             }
             if (onEdit != null || onDelete != null || onRetry != null) {
                 Spacer(Modifier.height(10.dp))
@@ -1754,44 +1999,17 @@ private fun MessageActionSheet(
 }
 
 @Composable
-internal fun FullscreenPhotoDialog(path: String, onDismiss: () -> Unit) {
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = path) {
-        value = withContext(Dispatchers.IO) { decodeScaledFileBitmap(path, maxDimensionPx = 2048) }
-    }
-    val loadedBitmap = bitmap
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.94f))
-                .clickable(onClick = onDismiss),
-            contentAlignment = Alignment.Center
-        ) {
-            if (loadedBitmap != null) {
-                Image(
-                    bitmap = loadedBitmap,
-                    contentDescription = "Full photo",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp)
-                )
-            }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(20.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.16f))
-            ) {
-                Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
-            }
-        }
-    }
+internal fun FullscreenPhotoDialog(
+    path: String,
+    onDismiss: () -> Unit,
+    onSave: (() -> Unit)? = null
+) {
+    ZoomableChatPhotoDialog(
+        photoFile = File(path),
+        title = "Group Photo",
+        onSave = onSave,
+        onDismiss = onDismiss
+    )
 }
 
 // ───────────────────────── Group info ─────────────────────────
@@ -1815,6 +2033,7 @@ private fun GroupInfoSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val service = remember { TorGroupMessaging.getInstance(context) }
+    val groupAvatars by service.groupAvatarsFlow.collectAsState()
     val contactManager = remember { OnionContactManager.getInstance(context) }
     val allContacts by contactManager.contactsFlow.collectAsState()
     val myContact = remember(allContacts) { contactManager.getMyContactInfo() }
@@ -1826,12 +2045,28 @@ private fun GroupInfoSheet(
     var showRename by remember { mutableStateOf(false) }
     var showTimerDialog by remember { mutableStateOf(false) }
     var showLeave by remember { mutableStateOf(false) }
+    var showGroupAvatarFullscreen by remember { mutableStateOf(false) }
     var memberToRemove by remember { mutableStateOf<GroupMemberEntity?>(null) }
+    var quickMemberTarget by remember {
+        mutableStateOf<Pair<ProfilePreviewSpec, OnionContactManager.OnionContact?>?>(null)
+    }
     var viewingMemberProfile by remember { mutableStateOf<ProfilePreviewSpec?>(null) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var renameText by remember(group.name) { mutableStateOf(group.name) }
 
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+
+    val groupAvatarPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                service.setGroupAvatar(group.groupId, uri)
+                    .onSuccess { toast("Group photo updated") }
+                    .onFailure { toast(it.message ?: "Could not update group photo") }
+            }
+        }
+    }
 
     val onlineCount = remember(members, connectedPeers) {
         members.count { m ->
@@ -1850,8 +2085,27 @@ private fun GroupInfoSheet(
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).navigationBarsPadding()) {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                GroupAvatar(group.name, size = 76.dp, onlineCount = onlineCount)
-                Spacer(Modifier.height(12.dp))
+                GroupAvatar(
+                    name = group.name,
+                    size = 76.dp,
+                    onlineCount = onlineCount,
+                    avatarPath = groupAvatars[group.groupId],
+                    onClick = { showGroupAvatarFullscreen = true }
+                )
+                if (isLocalAdmin) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (groupAvatars[group.groupId] != null) "Change Group Photo" else "Set Group Photo",
+                        color = OnionUi.AccentBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { groupAvatarPicker.launch("image/*") }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 Text(group.name, color = OnionUi.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 22.sp)
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -1920,6 +2174,26 @@ private fun GroupInfoSheet(
                     Row(
                         Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                if (!isMe) {
+                                    quickMemberTarget = ProfilePreviewSpec(
+                                        title = member.memberNickname,
+                                        subtitle = if (isOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
+                                        avatarPath = memberContact?.avatarPath,
+                                        avatarId = memberContact?.avatarId ?: "aurora",
+                                        online = isOnline
+                                    ) to memberContact
+                                } else {
+                                    viewingMemberProfile = ProfilePreviewSpec(
+                                        title = "${member.memberNickname} (you)",
+                                        subtitle = "Your Tor Profile",
+                                        avatarPath = memberContact?.avatarPath,
+                                        avatarId = memberContact?.avatarId ?: "aurora",
+                                        online = true
+                                    )
+                                }
+                            }
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -1930,13 +2204,23 @@ private fun GroupInfoSheet(
                             size = 42.dp,
                             avatarPath = memberContact?.avatarPath,
                             onClick = {
-                                viewingMemberProfile = ProfilePreviewSpec(
-                                    title = member.memberNickname + if (isMe) " (you)" else "",
-                                    subtitle = if (isOnline) "Online · Group Member" else "Group Member",
-                                    avatarPath = memberContact?.avatarPath,
-                                    avatarId = memberContact?.avatarId ?: "aurora",
-                                    online = isOnline
-                                )
+                                if (!isMe) {
+                                    quickMemberTarget = ProfilePreviewSpec(
+                                        title = member.memberNickname,
+                                        subtitle = if (isOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
+                                        avatarPath = memberContact?.avatarPath,
+                                        avatarId = memberContact?.avatarId ?: "aurora",
+                                        online = isOnline
+                                    ) to memberContact
+                                } else {
+                                    viewingMemberProfile = ProfilePreviewSpec(
+                                        title = "${member.memberNickname} (you)",
+                                        subtitle = "Your Tor Profile",
+                                        avatarPath = memberContact?.avatarPath,
+                                        avatarId = memberContact?.avatarId ?: "aurora",
+                                        online = true
+                                    )
+                                }
                             }
                         )
                         Spacer(Modifier.width(12.dp))
@@ -2032,6 +2316,46 @@ private fun GroupInfoSheet(
             ) { Text("Leave group", fontWeight = FontWeight.Bold) }
             Spacer(Modifier.height(18.dp))
         }
+    }
+
+    quickMemberTarget?.let { (spec, memberContact) ->
+        WhatsAppProfileQuickDialog(
+            spec = spec,
+            onDismiss = { quickMemberTarget = null },
+            onExpandFullscreen = {
+                quickMemberTarget = null
+                viewingMemberProfile = spec
+            },
+            onMessageClick = { quickMemberTarget = null },
+            onVoiceCallClick = {
+                quickMemberTarget = null
+                if (memberContact != null) {
+                    com.seamless.android.call.SeamlessCallManager.getInstance(context)
+                        .startOutgoingCall(memberContact, isVideoCall = false)
+                } else {
+                    toast("Add contact directly for 1-to-1 calling")
+                }
+            },
+            onVideoCallClick = {
+                quickMemberTarget = null
+                if (memberContact != null) {
+                    com.seamless.android.call.SeamlessCallManager.getInstance(context)
+                        .startOutgoingCall(memberContact, isVideoCall = true)
+                } else {
+                    toast("Add contact directly for 1-to-1 calling")
+                }
+            }
+        )
+    }
+
+    if (showGroupAvatarFullscreen) {
+        FullscreenProfilePhotoViewer(
+            title = group.name,
+            subtitle = "${members.size} member${if (members.size == 1) "" else "s"} · End-to-End Encrypted",
+            avatarPath = groupAvatars[group.groupId],
+            avatarId = "aurora",
+            onDismiss = { showGroupAvatarFullscreen = false }
+        )
     }
 
     viewingMemberProfile?.let { spec ->

@@ -3,9 +3,11 @@ package com.seamless.android.ui.onion
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Videocam
@@ -56,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -63,12 +67,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.rememberAsyncImagePainter
 import com.seamless.android.data.AppDatabase
 import com.seamless.android.data.PrivateGroupEntity
 import com.seamless.android.net.OnionContactManager
 import com.seamless.android.net.TorContactTrustState
 import com.seamless.android.net.TorGroupMessaging
 import com.seamless.android.net.TorMessagingService
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -147,8 +153,13 @@ internal fun GroupAvatar(
     name: String,
     size: Dp = 52.dp,
     modifier: Modifier = Modifier,
-    onlineCount: Int = 0
+    onlineCount: Int = 0,
+    avatarPath: String? = null,
+    onClick: (() -> Unit)? = null
 ) {
+    val avatarFile = remember(avatarPath) {
+        avatarPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+    }
     val gradient = remember(name) {
         if (name.isBlank()) listOf(Color(0xFF2E2E38), Color(0xFF1A1A21))
         else AvatarGradients[(name.trim().lowercase().hashCode() and 0x7fffffff) % AvatarGradients.size]
@@ -159,24 +170,34 @@ internal fun GroupAvatar(
                 .size(size)
                 .clip(CircleShape)
                 .background(Brush.linearGradient(gradient))
-                .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
+                .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                .let { base -> if (onClick != null) base.clickable(onClick = onClick) else base },
             contentAlignment = Alignment.Center
         ) {
-            val words = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            val initials = when {
-                words.size >= 2 -> "${words[0].first().uppercaseChar()}${words[1].first().uppercaseChar()}"
-                words.size == 1 -> words[0].take(2).uppercase()
-                else -> null
-            }
-            if (initials != null) {
-                Text(
-                    initials,
-                    color = Color.White,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = (size.value * if (initials.length > 1) 0.34f else 0.40f).sp
+            if (avatarFile != null) {
+                Image(
+                    painter = rememberAsyncImagePainter(model = avatarFile),
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
-                Icon(Icons.Default.Groups, null, tint = Color.White, modifier = Modifier.size(size * 0.5f))
+                val words = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val initials = when {
+                    words.size >= 2 -> "${words[0].first().uppercaseChar()}${words[1].first().uppercaseChar()}"
+                    words.size == 1 -> words[0].take(2).uppercase()
+                    else -> null
+                }
+                if (initials != null) {
+                    Text(
+                        initials,
+                        color = Color.White,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = (size.value * if (initials.length > 1) 0.34f else 0.40f).sp
+                    )
+                } else {
+                    Icon(Icons.Default.Groups, null, tint = Color.White, modifier = Modifier.size(size * 0.5f))
+                }
             }
         }
         if (onlineCount > 0) {
@@ -218,7 +239,13 @@ internal fun ContactPickerList(
                     .padding(horizontal = 10.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                GroupAvatar(contact.nickname, size = 40.dp)
+                OnionAvatar(
+    label = contact.nickname,
+    online = false,
+    avatarId = contact.avatarId,
+    size = 40.dp,
+    avatarPath = contact.avatarPath
+)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(contact.nickname, color = OnionUi.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -293,6 +320,7 @@ internal fun GroupRow(group: PrivateGroupEntity, onClick: () -> Unit) {
     val service = remember { TorGroupMessaging.getInstance(context) }
     val messagingService = remember { TorMessagingService.getInstance(context) }
     val connectedPeers by messagingService.connectedPeersFlow.collectAsState()
+    val groupAvatars by service.groupAvatarsFlow.collectAsState()
     val lastReadMap by service.lastReadAtFlow.collectAsState()
     val lastRead = lastReadMap[group.groupId] ?: service.lastReadAt(group.groupId)
     val last by remember(group.groupId) { dao.getLastMessage(group.groupId) }.collectAsState(initial = null)
@@ -350,7 +378,11 @@ internal fun GroupRow(group: PrivateGroupEntity, onClick: () -> Unit) {
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        GroupAvatar(group.name, onlineCount = onlineCount)
+        GroupAvatar(
+            name = group.name,
+            onlineCount = onlineCount,
+            avatarPath = groupAvatars[group.groupId]
+        )
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -504,11 +536,17 @@ internal fun GroupRow(group: PrivateGroupEntity, onClick: () -> Unit) {
 internal fun CreateGroupSheet(
     contacts: List<OnionContactManager.OnionContact>,
     onDismiss: () -> Unit,
-    onCreate: (name: String, invitees: Set<String>) -> Unit
+    onCreate: (name: String, invitees: Set<String>, avatarUri: Uri?) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf(emptySet<String>()) }
+    var pickedAvatarUri by remember { mutableStateOf<Uri?>(null) }
+    val avatarPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) pickedAvatarUri = uri
+    }
     val eligible = remember(contacts) {
         contacts.filter {
             !it.requiresRendezvous() &&
@@ -537,7 +575,42 @@ internal fun CreateGroupSheet(
                 .navigationBarsPadding()
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                GroupAvatar(name.ifBlank { "G" }, size = 46.dp)
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .clickable { avatarPicker.launch("image/*") },
+                    contentAlignment = Alignment.BottomEnd
+                ) {
+                    if (pickedAvatarUri != null) {
+                        Image(
+                            painter = rememberAsyncImagePainter(model = pickedAvatarUri),
+                            contentDescription = "Group photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape)
+                                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                        )
+                    } else {
+                        GroupAvatar(name.ifBlank { "G" }, size = 52.dp)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(OnionUi.PrimaryStart)
+                            .border(1.dp, OnionUi.CanvasRaised, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Photo,
+                            contentDescription = "Choose group photo",
+                            tint = OnionUi.OnPrimary,
+                            modifier = Modifier.size(10.dp)
+                        )
+                    }
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text("New Private Group", color = OnionUi.TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
@@ -545,7 +618,7 @@ internal fun CreateGroupSheet(
                         Icon(Icons.Default.Lock, null, tint = OnionUi.Online, modifier = Modifier.size(12.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            "End-to-end encrypted peer-to-peer group",
+                            "Tap photo to customize · End-to-end encrypted",
                             color = OnionUi.TextSecondary,
                             fontSize = 12.sp
                         )
@@ -620,7 +693,7 @@ internal fun CreateGroupSheet(
             }
             Spacer(Modifier.height(16.dp))
             Button(
-                onClick = { onCreate(name.trim(), selected) },
+                onClick = { onCreate(name.trim(), selected, pickedAvatarUri) },
                 enabled = name.isNotBlank(),
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(

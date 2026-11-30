@@ -54,6 +54,186 @@ class CallForegroundService : Service() {
         const val ACTION_END_CALL = "com.seamless.android.call.ACTION_END_CALL"
         const val EXTRA_CALL_ACTION = "com.seamless.android.call.EXTRA_CALL_ACTION"
 
+        fun ensureChannels(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Encrypted Voice & Video Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "P2P and Tor Onion encrypted voice and video calls"
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        private fun postFallbackIncomingNotification(context: Context) {
+            ensureChannels(context)
+            val callManager = SeamlessCallManager.getInstance(context)
+            val groupManager = GroupCallManager.getInstance(context)
+            val group = groupManager.sessionFlow.value
+            val single = callManager.sessionFlow.value
+            val notif = when {
+                group != null && group.state == GroupCallState.INCOMING_RINGING ->
+                    buildGroupNotificationStatic(context, group)
+                single != null && single.state == CallState.INCOMING_RINGING ->
+                    buildSingleNotificationStatic(context, single)
+                else -> return
+            }
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, notif)
+        }
+
+        private fun buildGroupNotificationStatic(context: Context, session: GroupCallSessionInfo): Notification {
+            val openAppIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPendingIntent = PendingIntent.getActivity(
+                context,
+                0,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val title = session.groupName.ifBlank { "Group Call" }
+            val count = session.participants.size.coerceAtLeast(1)
+            val subtitle = when (session.state) {
+                GroupCallState.INCOMING_RINGING -> session.statusMessage.ifBlank { "Incoming Encrypted Group Call" }
+                GroupCallState.JOINING -> "Joining encrypted group room..."
+                GroupCallState.ACTIVE -> "$count in call · ${if (session.forceTorOnly) "Tor Only" else "Encrypted"}${if (session.isMuted) " • Muted" else ""}"
+                GroupCallState.ENDED -> session.statusMessage.ifBlank { "Group call ended" }
+                else -> "End-to-End Encrypted Group Call"
+            }
+            val callerPerson = Person.Builder().setName(title).setImportant(true).build()
+            val isVideo = session.isLocalVideoEnabled || session.participants.any { it.isVideoEnabled }
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(title)
+                .setContentText(subtitle)
+                .setContentIntent(contentPendingIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(session.state != GroupCallState.INCOMING_RINGING)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+            if (session.state == GroupCallState.ACTIVE && session.connectedAtMs != null) {
+                builder.setUsesChronometer(true)
+                builder.setWhen(session.connectedAtMs)
+            }
+            if (session.state == GroupCallState.INCOMING_RINGING) {
+                builder.setPriority(NotificationCompat.PRIORITY_MAX)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val canFsi = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
+                if (canFsi) builder.setFullScreenIntent(contentPendingIntent, true)
+                val acceptPi = PendingIntent.getActivity(
+                    context,
+                    11,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        putExtra(EXTRA_CALL_ACTION, ACTION_ACCEPT_CALL)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val declinePi = PendingIntent.getBroadcast(
+                    context,
+                    12,
+                    Intent(context, CallNotificationActionReceiver::class.java).apply { action = ACTION_DECLINE_CALL },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePi, acceptPi).setIsVideo(isVideo))
+            } else {
+                val endPi = PendingIntent.getBroadcast(
+                    context,
+                    13,
+                    Intent(context, CallNotificationActionReceiver::class.java).apply { action = ACTION_END_CALL },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(callerPerson, endPi).setIsVideo(isVideo))
+            }
+            return builder.build()
+        }
+
+        private fun buildSingleNotificationStatic(context: Context, session: CallSessionInfo?): Notification {
+            val openAppIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPendingIntent = PendingIntent.getActivity(
+                context,
+                0,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val peerName = session?.peerNickname?.ifBlank { "Encrypted Peer" } ?: "Encrypted Peer"
+            val transportBadge = when {
+                session?.forceTorOnly == true -> "Tor Onion Strict"
+                session?.transportMode == CallTransportMode.DIRECT_P2P -> "Direct P2P"
+                else -> "Tor Onion P2P"
+            }
+            val callKind = if (session?.isVideoCall == true) "Video" else "Voice"
+            val muteTag = if (session?.isMuted == true) " • Muted" else ""
+            val subtitle = when (session?.state) {
+                CallState.INCOMING_RINGING -> "Incoming Encrypted $callKind Call ($transportBadge)"
+                CallState.OUTGOING_DIALING -> "Connecting $transportBadge circuit..."
+                CallState.OUTGOING_RINGING -> "Ringing via $transportBadge..."
+                CallState.ACTIVE -> "Encrypted $callKind • $transportBadge$muteTag"
+                CallState.ENDED -> session.statusMessage.ifBlank { "Call ended" }
+                else -> "End-to-End Encrypted"
+            }
+            val callerPerson = Person.Builder().setName(peerName).setImportant(true).build()
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(peerName)
+                .setContentText(subtitle)
+                .setContentIntent(contentPendingIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(session?.state != CallState.INCOMING_RINGING)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+            if (session?.state == CallState.ACTIVE && session.connectedAtMs != null) {
+                builder.setUsesChronometer(true)
+                builder.setWhen(session.connectedAtMs)
+            }
+            if (session?.state == CallState.INCOMING_RINGING) {
+                builder.setPriority(NotificationCompat.PRIORITY_MAX)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val canFsi = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
+                if (canFsi) builder.setFullScreenIntent(contentPendingIntent, true)
+                val acceptPi = PendingIntent.getActivity(
+                    context,
+                    1,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        putExtra(EXTRA_CALL_ACTION, ACTION_ACCEPT_CALL)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val declinePi = PendingIntent.getBroadcast(
+                    context,
+                    2,
+                    Intent(context, CallNotificationActionReceiver::class.java).apply { action = ACTION_DECLINE_CALL },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePi, acceptPi).setIsVideo(session.isVideoCall))
+            } else {
+                val endPi = PendingIntent.getBroadcast(
+                    context,
+                    3,
+                    Intent(context, CallNotificationActionReceiver::class.java).apply { action = ACTION_END_CALL },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(callerPerson, endPi).setIsVideo(session?.isVideoCall == true))
+            }
+            return builder.build()
+        }
+
         fun start(context: Context) {
             try {
                 val intent = Intent(context.applicationContext, CallForegroundService::class.java).apply {
@@ -65,7 +245,8 @@ class CallForegroundService : Service() {
                     context.applicationContext.startService(intent)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to start CallForegroundService: ${e.message}")
+                Log.w(TAG, "Background CallForegroundService start blocked (${e.message}); posting fallback notification")
+                runCatching { postFallbackIncomingNotification(context.applicationContext) }
             }
         }
 
@@ -223,9 +404,9 @@ class CallForegroundService : Service() {
                 single?.state == CallState.OUTGOING_RINGING
         }
         val wantsCam = if (groupAlive && group != null) {
-            group.isLocalVideoEnabled || group.participants.any { it.isVideoEnabled }
+            group.isLocalVideoEnabled
         } else {
-            single?.isLocalVideoEnabled == true || single?.isVideoCall == true
+            single?.isLocalVideoEnabled == true
         }
         promoteToForeground(notification, isActiveOrDialing, wantsCam)
     }
@@ -235,27 +416,40 @@ class CallForegroundService : Service() {
         isActiveOrDialing: Boolean,
         wantsCam: Boolean
     ) {
-        try {
-            val hasMicPerm = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val hasCamPerm = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCamPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-                if (isActiveOrDialing && hasMicPerm) {
-                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                }
-                if (isActiveOrDialing && wantsCam && hasCamPerm) {
-                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                }
-                startForeground(NOTIFICATION_ID, notification, fgsType)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val candidates = ArrayList<Int>(3)
+            if (isActiveOrDialing && hasMicPerm && wantsCam && hasCamPerm) {
+                candidates.add(
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                )
+            }
+            if (isActiveOrDialing && hasMicPerm) {
+                candidates.add(
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            }
+            candidates.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+            for (fgsType in candidates) {
+                val ok = runCatching { startForeground(NOTIFICATION_ID, notification, fgsType) }.isSuccess
+                if (ok) return
+            }
+            return
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
                 if (isActiveOrDialing && hasMicPerm) {
                     fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -271,231 +465,18 @@ class CallForegroundService : Service() {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Foreground service type fallback: ${e.message}")
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-            }
+            runCatching { startForeground(NOTIFICATION_ID, notification) }
         }
     }
 
-    private fun buildGroupCallNotification(session: GroupCallSessionInfo): Notification {
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+    private fun buildGroupCallNotification(session: GroupCallSessionInfo): Notification =
+        buildGroupNotificationStatic(this, session)
 
-        val title = session.groupName.ifBlank { "Group Call" }
-        val count = session.participants.size.coerceAtLeast(1)
-        val subtitle = when (session.state) {
-            GroupCallState.INCOMING_RINGING -> session.statusMessage.ifBlank { "Incoming Encrypted Group Call" }
-            GroupCallState.JOINING -> "Joining encrypted group room..."
-            GroupCallState.ACTIVE -> "$count in call · ${if (session.forceTorOnly) "Tor Only" else "Encrypted"}${if (session.isMuted) " • Muted" else ""}"
-            GroupCallState.ENDED -> session.statusMessage.ifBlank { "Group call ended" }
-            else -> "End-to-End Encrypted Group Call"
-        }
-
-        val callerPerson = Person.Builder()
-            .setName(title)
-            .setImportant(true)
-            .build()
-
-        val isVideo = session.isLocalVideoEnabled || session.participants.any { it.isVideoEnabled }
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title)
-            .setContentText(subtitle)
-            .setContentIntent(contentPendingIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(session.state != GroupCallState.INCOMING_RINGING)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-
-        if (session.state == GroupCallState.ACTIVE && session.connectedAtMs != null) {
-            builder.setUsesChronometer(true)
-            builder.setWhen(session.connectedAtMs)
-        }
-
-        if (session.state == GroupCallState.INCOMING_RINGING) {
-            builder.setPriority(NotificationCompat.PRIORITY_MAX)
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val canFsi = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
-            if (canFsi) {
-                builder.setFullScreenIntent(contentPendingIntent, true)
-            }
-            val acceptActivityIntent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra(EXTRA_CALL_ACTION, ACTION_ACCEPT_CALL)
-            }
-            val acceptPi = PendingIntent.getActivity(
-                this,
-                11,
-                acceptActivityIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val declineIntent = Intent(this, CallNotificationActionReceiver::class.java).apply {
-                action = ACTION_DECLINE_CALL
-            }
-            val declinePi = PendingIntent.getBroadcast(
-                this,
-                12,
-                declineIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.setStyle(
-                NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePi, acceptPi)
-                    .setIsVideo(isVideo)
-            )
-        } else {
-            val endIntent = Intent(this, CallNotificationActionReceiver::class.java).apply {
-                action = ACTION_END_CALL
-            }
-            val endPi = PendingIntent.getBroadcast(
-                this,
-                13,
-                endIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.setStyle(
-                NotificationCompat.CallStyle.forOngoingCall(callerPerson, endPi)
-                    .setIsVideo(isVideo)
-            )
-        }
-        return builder.build()
-    }
-
-    private fun buildCallNotification(session: CallSessionInfo?): Notification {
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val peerName = session?.peerNickname?.ifBlank { "Encrypted Peer" } ?: "Encrypted Peer"
-        val transportBadge = when {
-            session?.forceTorOnly == true -> "Tor Onion Strict"
-            session?.transportMode == CallTransportMode.DIRECT_P2P -> "Direct P2P"
-            else -> "Tor Onion P2P"
-        }
-        val callKind = if (session?.isVideoCall == true) "Video" else "Voice"
-        val muteTag = if (session?.isMuted == true) " • Muted" else ""
-
-        val subtitle = when (session?.state) {
-            CallState.INCOMING_RINGING -> "Incoming Encrypted $callKind Call ($transportBadge)"
-            CallState.OUTGOING_DIALING -> "Connecting $transportBadge circuit..."
-            CallState.OUTGOING_RINGING -> "Ringing via $transportBadge..."
-            CallState.ACTIVE -> "Encrypted $callKind • $transportBadge$muteTag"
-            CallState.ENDED -> session.statusMessage.ifBlank { "Call ended" }
-            else -> "End-to-End Encrypted"
-        }
-
-        val callerPerson = Person.Builder()
-            .setName(peerName)
-            .setImportant(true)
-            .build()
-
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(peerName)
-            .setContentText(subtitle)
-            .setContentIntent(contentPendingIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(session?.state != CallState.INCOMING_RINGING)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-
-        if (session?.state == CallState.ACTIVE && session.connectedAtMs != null) {
-            builder.setUsesChronometer(true)
-            builder.setWhen(session.connectedAtMs)
-        }
-
-        if (session?.state == CallState.INCOMING_RINGING) {
-            builder.setPriority(NotificationCompat.PRIORITY_MAX)
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val canFsi = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
-            if (canFsi) {
-                builder.setFullScreenIntent(contentPendingIntent, true)
-            }
-            val acceptActivityIntent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra(EXTRA_CALL_ACTION, ACTION_ACCEPT_CALL)
-            }
-            val acceptPi = PendingIntent.getActivity(
-                this,
-                1,
-                acceptActivityIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val declineIntent = Intent(this, CallNotificationActionReceiver::class.java).apply {
-                action = ACTION_DECLINE_CALL
-            }
-            val declinePi = PendingIntent.getBroadcast(
-                this,
-                2,
-                declineIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.setStyle(
-                NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePi, acceptPi)
-                    .setIsVideo(session.isVideoCall)
-            )
-        } else {
-            val endIntent = Intent(this, CallNotificationActionReceiver::class.java).apply {
-                action = ACTION_END_CALL
-            }
-            val endPi = PendingIntent.getBroadcast(
-                this,
-                3,
-                endIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.setStyle(
-                NotificationCompat.CallStyle.forOngoingCall(callerPerson, endPi)
-                    .setIsVideo(session?.isVideoCall == true)
-            )
-        }
-
-        return builder.build()
-    }
+    private fun buildCallNotification(session: CallSessionInfo?): Notification =
+        buildSingleNotificationStatic(this, session)
 
     private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Encrypted Voice & Video Calls",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "P2P and Tor Onion encrypted voice and video calls"
-                setSound(null, null)
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
-        }
+        ensureChannels(this)
     }
 
     private fun acquireWakeLock() {

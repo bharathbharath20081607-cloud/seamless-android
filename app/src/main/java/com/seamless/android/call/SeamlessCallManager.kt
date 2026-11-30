@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -388,7 +389,19 @@ class SeamlessCallManager private constructor(private val context: Context) {
             }
 
             override fun onTransportLost(generation: Int) {
-                // Automatic fallback tap on WebRtcVideoCallEngine resumes feeding CallVideoEngine
+                val cur = _sessionFlow.value ?: return
+                if (cur.state == CallState.ACTIVE && !cur.forceTorOnly) {
+                    audioEngine?.setTransportMode(false)
+                    videoEngine.requestImmediateKeyframe()
+                    _sessionFlow.update { s ->
+                        if (s != null && s.state == CallState.ACTIVE && !s.forceTorOnly) {
+                            s.copy(
+                                transportMode = CallTransportMode.TOR_ONION,
+                                statusMessage = "Reconnecting encrypted route…"
+                            )
+                        } else s
+                    }
+                }
             }
 
             override fun onFallbackVideoFrame(frame: org.webrtc.VideoFrame) {
@@ -772,6 +785,7 @@ class SeamlessCallManager private constructor(private val context: Context) {
                     )
                 }
                 CallForegroundService.start(context)
+                audioEngine?.setDialingProximityActive(!isVideoCall)
                 registerCallNetworkCallback()
                 startRingTimeout(callId)
                 startTorAudioSenderLoop(callId)
@@ -1108,6 +1122,8 @@ class SeamlessCallManager private constructor(private val context: Context) {
         return next
     }
 
+    fun getConnectedBluetoothName(): String? = audioEngine?.getConnectedBluetoothName()
+
     fun setAudioRoute(route: AudioRoute) {
         audioEngine?.setAudioRoute(route)
         _sessionFlow.update { it?.copy(isSpeakerphone = route == AudioRoute.SPEAKER) }
@@ -1416,7 +1432,12 @@ class SeamlessCallManager private constructor(private val context: Context) {
                                 val myCanonical = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(
                                     TorMessagingService.getInstance(context).getMyContactInfo().onionAddress
                                 )
-                                if (myCanonical.isNotBlank() && myCanonical < canonicalSender) {
+                                val yieldToPeer = if (myCanonical.isNotBlank()) {
+                                    myCanonical < canonicalSender
+                                } else {
+                                    callId < current.callId
+                                }
+                                if (yieldToPeer) {
                                     Log.i(TAG, "⚡ Resolving simultaneous call glare: yielding outgoing offer to $canonicalSender")
                                     cleanupCallResourcesLocked()
                                 } else {
@@ -2277,33 +2298,37 @@ class SeamlessCallManager private constructor(private val context: Context) {
             )
         )
 
-        for (fecParity in fecParities) {
-            val fecAad = ByteBuffer.allocate(1 + 16 + 8 + 8)
-                .put(TOR_AUDIO_FEC_MAGIC)
-                .putLong(callUuid.mostSignificantBits)
-                .putLong(callUuid.leastSignificantBits)
-                .putLong(sequence)
-                .putLong(timestampMs)
-                .array()
-            val fecNonce = nextMonotonicNonce()
-            val fecCipher = encryptUdpGcm(fecParity, crypto.sendKey, fecNonce, fecAad, crypto.sendKeySpec)
-            if (fecCipher != null) {
-                val fecTorPayload = ByteBuffer.allocate(1 + 16 + DIRECT_UDP_NONCE_BYTES + fecCipher.size)
+        if (TorMessagingService.getInstance(context).hasActiveBulkLane(session.peerOnion)) {
+            val peerHasDirectUdp = !session.forceTorOnly && verifiedDirectPeerEndpoint != null
+            val fecSlice = if (peerHasDirectUdp) fecParities else fecParities.take(1)
+            for (fecParity in fecSlice) {
+                val fecAad = ByteBuffer.allocate(1 + 16 + 8 + 8)
                     .put(TOR_AUDIO_FEC_MAGIC)
                     .putLong(callUuid.mostSignificantBits)
                     .putLong(callUuid.leastSignificantBits)
-                    .put(fecNonce)
-                    .put(fecCipher)
+                    .putLong(sequence)
+                    .putLong(timestampMs)
                     .array()
-                torAudioOutChannel.trySend(
-                    OutboundTorAudioItem(
-                        recipientOnion = session.peerOnion,
-                        sequence = sequence,
-                        timestampMs = timestampMs,
-                        payload = fecTorPayload,
-                        isFecParity = true
+                val fecNonce = nextMonotonicNonce()
+                val fecCipher = encryptUdpGcm(fecParity, crypto.sendKey, fecNonce, fecAad, crypto.sendKeySpec)
+                if (fecCipher != null) {
+                    val fecTorPayload = ByteBuffer.allocate(1 + 16 + DIRECT_UDP_NONCE_BYTES + fecCipher.size)
+                        .put(TOR_AUDIO_FEC_MAGIC)
+                        .putLong(callUuid.mostSignificantBits)
+                        .putLong(callUuid.leastSignificantBits)
+                        .put(fecNonce)
+                        .put(fecCipher)
+                        .array()
+                    torAudioOutChannel.trySend(
+                        OutboundTorAudioItem(
+                            recipientOnion = session.peerOnion,
+                            sequence = sequence,
+                            timestampMs = timestampMs,
+                            payload = fecTorPayload,
+                            isFecParity = true
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -3482,6 +3507,10 @@ class SeamlessCallManager private constructor(private val context: Context) {
                 val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                     ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
                 ringtone = RingtoneManager.getRingtone(context, uri)?.also {
+                    it.audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         it.isLooping = true
                     }
@@ -3556,7 +3585,7 @@ class SeamlessCallManager private constructor(private val context: Context) {
             )
             val kind = if (session.isVideoCall) "video" else "voice"
             val notif = NotificationCompat.Builder(context, MISSED_CALL_CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Missed $kind call")
                 .setContentText("From ${session.peerNickname}")
                 .setAutoCancel(true)
@@ -3571,8 +3600,9 @@ class SeamlessCallManager private constructor(private val context: Context) {
     private fun startOutgoingRingbackTone() {
         ringbackJob?.cancel()
         ringbackJob = scope.launch {
+            var tg: ToneGenerator? = null
             try {
-                val tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55)
+                tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55)
                 toneGenerator = tg
                 while (isActive) {
                     val s = _sessionFlow.value
@@ -3582,7 +3612,11 @@ class SeamlessCallManager private constructor(private val context: Context) {
                     tg.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1000)
                     delay(3000L)
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                if (toneGenerator === tg) toneGenerator = null
+                runCatching { tg?.stopTone(); tg?.release() }
+            }
         }
     }
 
@@ -3614,6 +3648,33 @@ class SeamlessCallManager private constructor(private val context: Context) {
 
         val peerOnion = existing.peerOnion
         val isIncoming = existing.isIncoming
+        if (notifyPeer && peerOnion.isNotBlank()) {
+            val messaging = TorMessagingService.getInstance(context)
+            val myInfo = messaging.getMyContactInfo()
+            val hangupPayload = buildSignalJson(
+                type = "HANGUP",
+                callId = callId,
+                senderOnion = myInfo.onionAddress,
+                senderNickname = myInfo.nickname,
+                senderPubKey = myInfo.publicKey
+            )
+            val udpTarget = verifiedDirectPeerEndpoint
+            val sock = udpSocket
+            if (udpTarget != null && sock != null && !sock.isClosed) {
+                runCatching {
+                    val pkt = ByteBuffer.allocate(1 + 4 + hangupPayload.size)
+                        .put(VIDEO_CTRL_WEBRTC_SIG)
+                        .putInt(hangupPayload.size)
+                        .put(hangupPayload)
+                        .array()
+                    sock.send(DatagramPacket(pkt, pkt.size, udpTarget))
+                }
+            }
+            scope.launch {
+                sendCallSignalWithRetry(messaging, peerOnion, hangupPayload, maxAttempts = 3)
+            }
+        }
+        audioEngine?.setDialingProximityActive(false)
         cleanupCallResourcesLocked()
 
         _sessionFlow.value = existing.copy(
@@ -3622,21 +3683,6 @@ class SeamlessCallManager private constructor(private val context: Context) {
             remoteVoiceLevel = 0f,
             statusMessage = reason
         )
-
-        if (notifyPeer && peerOnion.isNotBlank()) {
-            scope.launch {
-                val messaging = TorMessagingService.getInstance(context)
-                val myInfo = messaging.getMyContactInfo()
-                val hangupPayload = buildSignalJson(
-                    type = "HANGUP",
-                    callId = callId,
-                    senderOnion = myInfo.onionAddress,
-                    senderNickname = myInfo.nickname,
-                    senderPubKey = myInfo.publicKey
-                )
-                sendCallSignalWithRetry(messaging, peerOnion, hangupPayload, maxAttempts = 3)
-            }
-        }
 
         if (!logText.isNullOrBlank()) {
             scope.launch {

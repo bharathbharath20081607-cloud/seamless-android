@@ -1386,6 +1386,34 @@ class OnionMessageQueue private constructor(private val context: Context) {
     suspend fun flush() {
         persistSnapshot()
     }
+
+    /** Removes all queued frames belonging to a removed contact and returns any attachment paths. */
+    suspend fun clearForRecipient(recipientOnion: String): Set<String> = mutex.withLock {
+        val canonicalTarget = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(recipientOnion)
+            .ifBlank { recipientOnion.trim().lowercase() }
+        val closedPaths = HashSet<String>()
+        val affectedUiIds = HashSet<String>()
+        val iter = queues.entries.iterator()
+        while (iter.hasNext()) {
+            val (key, list) = iter.next()
+            val keyCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(key)
+                .ifBlank { key.trim().lowercase() }
+            if (keyCanon == canonicalTarget || key == recipientOnion) {
+                list.forEach { msg ->
+                    messageById.remove(msg.id)
+                    deliveryStatus.remove(msg.id)
+                    msg.uiMessageId?.let(affectedUiIds::add)
+                    msg.lazyFileSpec?.sourcePath?.let(closedPaths::add)
+                }
+                iter.remove()
+            }
+        }
+        var trackersChanged = false
+        affectedUiIds.forEach { if (outgoingTrackers.remove(it) != null) trackersChanged = true }
+        if (trackersChanged) publishOutgoingProgress()
+        saveToDisk()
+        closedPaths
+    }
     
     /**
      * Clear all queues (for testing or reset)

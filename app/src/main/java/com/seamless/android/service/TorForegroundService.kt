@@ -75,15 +75,6 @@ class TorForegroundService : Service() {
                 runCatching { TorBackgroundWorker.schedule(context.applicationContext) }
             }
         }
-        fun startLegacyUnused(context: Context) {
-            val intent = Intent(context, TorForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            Log.i(TAG, "🧅 TorForegroundService start requested")
-        }
 
         fun stop(context: Context) {
             context.stopService(Intent(context, TorForegroundService::class.java))
@@ -122,7 +113,19 @@ class TorForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, createNotification("Connecting to Tor..."))
             }
         } catch (e: Exception) {
-            runCatching { startForeground(NOTIFICATION_ID, createNotification("Connecting to Tor...")) }
+            if (Build.VERSION.SDK_INT >= 34) {
+                runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        createNotification("Connecting to Tor..."),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                    )
+                }.onFailure {
+                    runCatching { startForeground(NOTIFICATION_ID, createNotification("Connecting to Tor...")) }
+                }
+            } else {
+                runCatching { startForeground(NOTIFICATION_ID, createNotification("Connecting to Tor...")) }
+            }
         }
 
         // Acquire partial wake lock to keep CPU running for Tor circuits
@@ -151,6 +154,12 @@ class TorForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand")
         return START_STICKY // Auto-restart if killed
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Android foreground service timeout reached (type=$fgsType); scheduling Tor worker & stopping")
+        runCatching { TorBackgroundWorker.schedule(applicationContext) }
+        stopSelf(startId)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

@@ -100,11 +100,14 @@ fun PrivateGroupsScreen(
         CreateGroupSheet(
             contacts = contacts,
             onDismiss = { showCreateSheet = false },
-            onCreate = { name, invitees ->
+            onCreate = { name, invitees, avatarUri ->
                 showCreateSheet = false
                 scope.launch {
                     groupService.createGroup(name, invitees)
                         .onSuccess { created ->
+                            if (avatarUri != null) {
+                                groupService.setGroupAvatar(created.groupId, avatarUri)
+                            }
                             Toast.makeText(context, "Group \"${created.name}\" created", Toast.LENGTH_SHORT).show()
                             onGroupClick(created)
                         }

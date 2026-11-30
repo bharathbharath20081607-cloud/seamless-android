@@ -200,46 +200,16 @@ class MainActivity : OrientationAwareActivity() {
             }
         }
 
+        com.seamless.android.service.CallForegroundService.ensureChannels(applicationContext)
+        applyCallWindowFlagsSynchronously()
         handleCallActionIntent(intent)
 
         lifecycleScope.launch {
             kotlinx.coroutines.flow.combine(
                 com.seamless.android.call.SeamlessCallManager.getInstance(applicationContext).sessionFlow,
                 com.seamless.android.call.GroupCallManager.getInstance(applicationContext).sessionFlow
-            ) { singleSession, groupSession -> singleSession to groupSession }.collect { (session, groupSession) ->
-                val hasSingle = session != null &&
-                    session.state != com.seamless.android.call.CallState.IDLE &&
-                    session.state != com.seamless.android.call.CallState.ENDED
-                val hasGroup = groupSession != null &&
-                    groupSession.state != com.seamless.android.call.GroupCallState.IDLE &&
-                    groupSession.state != com.seamless.android.call.GroupCallState.ENDED
-                val hasCall = hasSingle || hasGroup
-                val showOverLockscreen = (hasSingle && !session!!.isMinimized) ||
-                    (hasGroup && !groupSession!!.isMinimized)
-                val incomingRinging = (hasSingle && session!!.state == com.seamless.android.call.CallState.INCOMING_RINGING) ||
-                    (hasGroup && groupSession!!.state == com.seamless.android.call.GroupCallState.INCOMING_RINGING)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    setShowWhenLocked(showOverLockscreen)
-                    setTurnScreenOn(incomingRinging)
-                } else {
-                    @Suppress("DEPRECATION")
-                    if (showOverLockscreen) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
-                    }
-                    @Suppress("DEPRECATION")
-                    if (incomingRinging) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
-                    }
-                }
-                if (hasCall) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
+            ) { singleSession, groupSession -> singleSession to groupSession }.collect { (_, _) ->
+                applyCallWindowFlagsSynchronously()
             }
         }
         
@@ -858,6 +828,7 @@ class MainActivity : OrientationAwareActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyCallWindowFlagsSynchronously()
         handleCallActionIntent(intent)
         nfcHandoverService.handleNfcIntent(intent)
         // Handle notification intents when app is already running
@@ -866,16 +837,68 @@ class MainActivity : OrientationAwareActivity() {
         }
     }
 
+    private fun applyCallWindowFlagsSynchronously() {
+        val session = com.seamless.android.call.SeamlessCallManager.getInstance(applicationContext).sessionFlow.value
+        val groupSession = com.seamless.android.call.GroupCallManager.getInstance(applicationContext).sessionFlow.value
+        val hasSingle = session != null &&
+            session.state != com.seamless.android.call.CallState.IDLE &&
+            session.state != com.seamless.android.call.CallState.ENDED
+        val hasGroup = groupSession != null &&
+            groupSession.state != com.seamless.android.call.GroupCallState.IDLE &&
+            groupSession.state != com.seamless.android.call.GroupCallState.ENDED
+        val hasCall = hasSingle || hasGroup
+        val showOverLockscreen = (hasSingle && !session!!.isMinimized) ||
+            (hasGroup && !groupSession!!.isMinimized)
+        val incomingRinging = (hasSingle && session!!.state == com.seamless.android.call.CallState.INCOMING_RINGING) ||
+            (hasGroup && groupSession!!.state == com.seamless.android.call.GroupCallState.INCOMING_RINGING)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(showOverLockscreen)
+            setTurnScreenOn(incomingRinging)
+        } else {
+            @Suppress("DEPRECATION")
+            if (showOverLockscreen) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+            @Suppress("DEPRECATION")
+            if (incomingRinging) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            }
+        }
+        if (hasCall) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun handleCallActionIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.getStringExtra(com.seamless.android.service.CallForegroundService.EXTRA_CALL_ACTION)
         if (action == com.seamless.android.service.CallForegroundService.ACTION_ACCEPT_CALL) {
             intent.removeExtra(com.seamless.android.service.CallForegroundService.EXTRA_CALL_ACTION)
+            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                androidx.core.app.ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(android.Manifest.permission.RECORD_AUDIO),
+                    8842
+                )
+                return
+            }
             val groupCall = com.seamless.android.call.GroupCallManager.getInstance(applicationContext)
             if (groupCall.hasActiveCall()) {
                 groupCall.acceptIncomingGroupCall()
             } else {
-                com.seamless.android.call.SeamlessCallManager.getInstance(applicationContext).acceptIncomingCall()
+                // Privacy-safe default from lockscreen/notification: answer voice-only until user enables camera
+                com.seamless.android.call.SeamlessCallManager.getInstance(applicationContext)
+                    .acceptIncomingCall(withVideo = false)
             }
         }
     }
@@ -934,11 +957,16 @@ class MainActivity : OrientationAwareActivity() {
         super.onUserLeaveHint()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val session = com.seamless.android.call.SeamlessCallManager.getInstance(applicationContext).sessionFlow.value
-            val inActiveVideoCall = session != null &&
+            val inActiveSingleVideo = session != null &&
                 session.state == com.seamless.android.call.CallState.ACTIVE &&
                 !session.isMinimized &&
                 (session.isVideoCall || session.isLocalVideoEnabled || session.isRemoteVideoEnabled)
-            if (inActiveVideoCall) {
+            val groupSession = com.seamless.android.call.GroupCallManager.getInstance(applicationContext).sessionFlow.value
+            val inActiveGroupVideo = groupSession != null &&
+                groupSession.state == com.seamless.android.call.GroupCallState.ACTIVE &&
+                !groupSession.isMinimized &&
+                (groupSession.isLocalVideoEnabled || groupSession.participants.any { it.isVideoEnabled })
+            if (inActiveSingleVideo || inActiveGroupVideo) {
                 runCatching {
                     val params = android.app.PictureInPictureParams.Builder()
                         .setAspectRatio(android.util.Rational(9, 16))

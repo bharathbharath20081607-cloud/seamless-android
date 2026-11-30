@@ -108,8 +108,30 @@ class TorMessagingService private constructor(private val context: Context) {
     // Sequence managers per peer
     private val sequenceManagers = ConcurrentHashMap<String, OnionMessageProtocol.SequenceManager>()
     
-    // Message listener
-    private var messageListener: MessageListener? = null
+    // Message listeners (legacy single slot + concurrent UI listener set)
+    @Volatile private var legacyMessageListener: MessageListener? = null
+    private val extraMessageListeners = java.util.concurrent.CopyOnWriteArraySet<MessageListener>()
+    private val messageListener: MessageListener = object : MessageListener {
+        override fun onMessageReceived(contact: OnionContactManager.OnionContact, message: OnionMessage) {
+            legacyMessageListener?.onMessageReceived(contact, message)
+            extraMessageListeners.forEach { it.onMessageReceived(contact, message) }
+        }
+
+        override fun onDeliveryStatusChanged(messageId: String, status: OnionMessageProtocol.DeliveryState) {
+            legacyMessageListener?.onDeliveryStatusChanged(messageId, status)
+            extraMessageListeners.forEach { it.onDeliveryStatusChanged(messageId, status) }
+        }
+
+        override fun onPeerOnline(contact: OnionContactManager.OnionContact) {
+            legacyMessageListener?.onPeerOnline(contact)
+            extraMessageListeners.forEach { it.onPeerOnline(contact) }
+        }
+
+        override fun onPeerOffline(contact: OnionContactManager.OnionContact) {
+            legacyMessageListener?.onPeerOffline(contact)
+            extraMessageListeners.forEach { it.onPeerOffline(contact) }
+        }
+    }
     
     // Service state
     private val _serviceState = MutableStateFlow(ServiceState.STOPPED)
@@ -205,6 +227,9 @@ class TorMessagingService private constructor(private val context: Context) {
     private val _directShredReceiptsFlow = MutableStateFlow<Set<String>>(emptySet())
     val directShredReceiptsFlow: StateFlow<Set<String>> = _directShredReceiptsFlow.asStateFlow()
 
+    private val _contactDisappearingTtls = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val contactDisappearingTtlsFlow: StateFlow<Map<String, Long>> = _contactDisappearingTtls.asStateFlow()
+
     init {
         loadDirectRichState()
     }
@@ -216,6 +241,7 @@ class TorMessagingService private constructor(private val context: Context) {
             val deleted = mutableSetOf<String>()
             val burned = mutableSetOf<String>()
             val shredReceipts = mutableSetOf<String>()
+            val ttls = mutableMapOf<String, Long>()
             synchronized(directRichLock) {
                 directRichPrefs.all.forEach { (key, value) ->
                     when {
@@ -233,6 +259,7 @@ class TorMessagingService private constructor(private val context: Context) {
                         key.startsWith("deleted:") && value == true -> deleted.add(key.removePrefix("deleted:"))
                         key.startsWith("burned:") && value == true -> burned.add(key.removePrefix("burned:"))
                         key.startsWith("shred:") && value == true -> shredReceipts.add(key.removePrefix("shred:"))
+                        key.startsWith("ttl:") && value is Long && value > 0L -> ttls[key.removePrefix("ttl:")] = value
                     }
                 }
             }
@@ -241,18 +268,28 @@ class TorMessagingService private constructor(private val context: Context) {
             _directDeletedIdsFlow.value = deleted
             _directBurnedIdsFlow.value = burned
             _directShredReceiptsFlow.value = shredReceipts
+            _contactDisappearingTtls.value = ttls
         }
     }
 
-    private fun updateDirectReactionState(targetMessageId: String, actorKey: String, emoji: String, action: String) {
+    private fun updateDirectReactionState(
+        targetMessageId: String,
+        actorKey: String,
+        emoji: String,
+        action: String,
+        timestamp: Long = System.currentTimeMillis()
+    ) {
         synchronized(directRichLock) {
+            val tsKey = "react_ts:$targetMessageId:$actorKey"
+            val prevTs = directRichPrefs.getLong(tsKey, 0L)
+            if (timestamp < prevTs) return
             val current = _directReactionsFlow.value[targetMessageId]?.toMutableMap() ?: mutableMapOf()
             if (action == "remove" || emoji.isBlank()) {
                 current.remove(actorKey)
             } else {
                 current[actorKey] = emoji
             }
-            val editor = directRichPrefs.edit()
+            val editor = directRichPrefs.edit().putLong(tsKey, timestamp)
             if (current.isEmpty()) {
                 editor.remove("react:$targetMessageId")
                 _directReactionsFlow.update { it - targetMessageId }
@@ -361,6 +398,9 @@ class TorMessagingService private constructor(private val context: Context) {
     private val lastPrimaryKeepaliveAt = ConcurrentHashMap<String, Long>()
     private val lastSeenBulkConnectionIds = ConcurrentHashMap<String, String>()
     private val previewShownTransfers = ConcurrentHashMap.newKeySet<String>()
+    private val pendingProfileTier1Acks = ConcurrentHashMap<String, Pair<String, String>>()
+    private val pendingProfileHdAcks = ConcurrentHashMap<String, Pair<String, String>>()
+    private val lastProfileRequestAt = ConcurrentHashMap<String, Long>()
     @Volatile private var ownMailboxOnion: String? = null
 
     private enum class DeliveryLane { EXPRESS, BULK }
@@ -460,7 +500,97 @@ class TorMessagingService private constructor(private val context: Context) {
      * Set message listener
      */
     fun setMessageListener(listener: MessageListener?) {
-        messageListener = listener
+        legacyMessageListener = listener
+    }
+
+    fun addMessageListener(listener: MessageListener) {
+        extraMessageListeners.add(listener)
+    }
+
+    fun removeMessageListener(listener: MessageListener) {
+        extraMessageListeners.remove(listener)
+    }
+
+    fun hasActiveBulkLane(peerOnion: String): Boolean =
+        circuitManager.hasActiveBulkConnection(canonicalPeerKey(peerOnion))
+
+    fun getContactDisappearingTtl(contactId: String): Long =
+        _contactDisappearingTtls.value[contactId] ?: 0L
+
+    suspend fun setContactDisappearingTtl(contactId: String, ttlMs: Long): Result<Unit> = runCatching {
+        val clamped = ttlMs.coerceIn(0L, 30L * 24 * 3600 * 1000L)
+        synchronized(directRichLock) {
+            val editor = directRichPrefs.edit()
+            if (clamped > 0L) editor.putLong("ttl:$contactId", clamped) else editor.remove("ttl:$contactId")
+            editor.apply()
+        }
+        _contactDisappearingTtls.update { cur -> if (clamped > 0L) cur + (contactId to clamped) else cur - contactId }
+        val contact = contactManager.getContact(contactId)
+        if (contact != null && !contact.requiresRendezvous()) {
+            val ctrl = TorRichChatCodec.encodeDirectControl(
+                TorRichChatCodec.DirectControlEvent(
+                    action = "disappearing_timer",
+                    targetMessageId = "ttl",
+                    text = clamped.toString()
+                )
+            )
+            sendMessageToOnion(contact.onionAddress, ctrl, completesUiMessage = false)
+        }
+    }
+
+    suspend fun purgeAllExpiredDirectMessages() {
+        val activeTtls = _contactDisappearingTtls.value.filterValues { it > 0L }
+        if (activeTtls.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for ((contactId, ttl) in activeTtls) {
+            val contact = contactManager.getContact(contactId) ?: continue
+            val cutoff = (now - ttl).coerceAtLeast(1L)
+            runCatching {
+                val paths = messageRepository.purgeExpiredForContact(contact, cutoff)
+                paths.forEach { TorRichChatCodec.AegisShredder.shredPath(it) }
+            }
+        }
+    }
+
+    suspend fun clearConversationCompletely(contactId: String) {
+        val contact = contactManager.getContact(contactId) ?: return
+        val messages = runCatching { messageRepository.getMessagesForContactOnce(contact.onionAddress) }.getOrDefault(emptyList())
+        val uiIds = messages.map { it.id }.toSet()
+        val paths = runCatching { messageRepository.deleteConversationForContact(contact) }.getOrDefault(emptyList())
+        if (uiIds.isNotEmpty()) {
+            val extraPaths = runCatching { messageQueue.cancelUiMessages(uiIds, paths.toSet()) }.getOrDefault(emptySet())
+            extraPaths.forEach { attachmentTransfer.closeOutgoingReadHandle(it) }
+            synchronized(directRichLock) {
+                val editor = directRichPrefs.edit()
+                uiIds.forEach { id ->
+                    editor.remove("react:$id").remove("edited:$id").remove("deleted:$id").remove("burned:$id").remove("shred:$id")
+                }
+                editor.apply()
+            }
+        }
+        paths.forEach { TorRichChatCodec.AegisShredder.shredPath(it) }
+        messageNotifier.cancelContact(contactId)
+    }
+
+    suspend fun removeContactCompletely(contactId: String) {
+        val contact = contactManager.getContact(contactId)
+        clearConversationCompletely(contactId)
+        contact?.onionAddress?.let { onion ->
+            val canon = canonicalPeerKey(onion)
+            messageQueue.clearForRecipient(canon)
+            synchronized(directRichLock) {
+                directRichPrefs.edit()
+                    .remove("prof_sent:$canon")
+                    .remove("prof_hd_sent:$canon")
+                    .remove("ttl:$contactId")
+                    .apply()
+            }
+            _contactDisappearingTtls.update { it - contactId }
+        }
+        contact?.mailboxOnion?.takeIf { it.isNotBlank() }?.let { mb ->
+            runCatching { mailboxClient.unregisterMailbox(mb) }
+        }
+        contactManager.removeContact(contactId)
     }
 
     /** Avoid a redundant system notification while this Tor chat is visible. */
@@ -662,7 +792,8 @@ class TorMessagingService private constructor(private val context: Context) {
                         directRichPrefs.edit().remove("prof_hd_sent:$canonical").apply()
                     }
                 }
-                if (prevSent != fingerprint && !(prevSent == null && avatarHash == "none")) {
+                val hasCustomNickname = myInfo.nickname.isNotBlank() && myInfo.nickname != "Anonymous"
+                if (prevSent != fingerprint && (forceIfChanged || avatarHash != "none" || prevSent != null || hasCustomNickname)) {
                     val wireText = TorRichChatCodec.encodeProfileSync(
                         TorRichChatCodec.ProfileSyncPayload(
                             avatarHash = avatarHash,
@@ -672,17 +803,15 @@ class TorMessagingService private constructor(private val context: Context) {
                         )
                     )
                     val res = sendMessageToOnion(canonical, wireText, completesUiMessage = false)
-                    if (res.isSuccess) {
-                        synchronized(directRichLock) {
-                            directRichPrefs.edit().putString("prof_sent:$canonical", fingerprint).apply()
-                        }
+                    res.getOrNull()?.let { queuedId ->
+                        pendingProfileTier1Acks[queuedId] = canonical to fingerprint
                     }
                 }
-                if (avatarHash != "none" && circuitManager.hasActiveConnection(canonical)) {
+                if (avatarHash != "none") {
                     val prevHdSent = synchronized(directRichLock) {
                         directRichPrefs.getString("prof_hd_sent:$canonical", null)
                     }
-                    if (prevHdSent != avatarHash) {
+                    if (forceIfChanged || prevHdSent != avatarHash) {
                         val hdFile = contactManager.prepareMyHdAvatarFile(avatarHash)
                         if (hdFile != null) {
                             val hdRes = sendAttachmentFromFile(
@@ -692,15 +821,41 @@ class TorMessagingService private constructor(private val context: Context) {
                                 fileName = "${OnionContactManager.HD_PROFILE_AVATAR_PREFIX}$avatarHash",
                                 keepSourceFile = true
                             )
-                            if (hdRes.isSuccess) {
-                                synchronized(directRichLock) {
-                                    directRichPrefs.edit().putString("prof_hd_sent:$canonical", avatarHash).apply()
-                                }
+                            hdRes.getOrNull()?.takeIf { it.isNotBlank() }?.let { finalChunkId ->
+                                pendingProfileHdAcks[finalChunkId] = canonical to avatarHash
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /** Actively requests a peer's current Tor profile (photo/style/nickname) if missing locally. */
+    fun requestPeerProfileIfMissing(contactId: String, force: Boolean = false) {
+        val contact = contactManager.getContact(contactId) ?: return
+        if (contact.requiresRendezvous() ||
+            contact.effectiveTrustState() == TorContactTrustState.BLOCKED ||
+            contact.effectiveTrustState() == TorContactTrustState.KEY_CHANGED
+        ) {
+            return
+        }
+        val hasLocalPhoto = !contact.avatarPath.isNullOrBlank() && java.io.File(contact.avatarPath).exists()
+        if (hasLocalPhoto && !force) return
+        val canonical = canonicalPeerKey(contact.onionAddress)
+        if (!OnionContactManager.OnionContact.isValidOnionEndpoint(canonical)) return
+        val now = System.currentTimeMillis()
+        val prevReq = lastProfileRequestAt[canonical] ?: 0L
+        if (!force && now - prevReq < 25_000L) return
+        lastProfileRequestAt[canonical] = now
+        scope.launch {
+            val ctrl = TorRichChatCodec.encodeDirectControl(
+                TorRichChatCodec.DirectControlEvent(
+                    action = "profile_request",
+                    targetMessageId = "profile"
+                )
+            )
+            sendMessageToOnion(canonical, ctrl, completesUiMessage = false)
         }
     }
     
@@ -1046,8 +1201,10 @@ class TorMessagingService private constructor(private val context: Context) {
             )
             deliveryRoutes[queuedMessageId] = TorDeliveryRoute.QUEUED
             updateChainHead(canonicalRecipient, envelope.chainHash())
-            scope.launch {
-                syncEngine.addMessageForSync(messageId.toString(), frame.encode(), canonicalRecipient)
+            if (completesUiMessage) {
+                scope.launch {
+                    syncEngine.addMessageForSync(messageId.toString(), frame.encode(), canonicalRecipient)
+                }
             }
             dispatchRecipientNow(canonicalRecipient)
             
@@ -2520,6 +2677,7 @@ class TorMessagingService private constructor(private val context: Context) {
                     }
 
                     reconnectKnownContacts()
+                    purgeAllExpiredDirectMessages()
                 } catch (e: Exception) {
                     Log.e(TAG, "Error in heartbeat loop: ${e.message}")
                 }
@@ -3473,6 +3631,9 @@ class TorMessagingService private constructor(private val context: Context) {
                         avatarStyle = profSync.avatarStyle,
                         nickname = profSync.nickname
                     )
+                    if (profSync.nickname.isNotBlank()) {
+                        runCatching { messageRepository.updateContactNickname(contact.id, profSync.nickname) }
+                    }
                     updateChainHead(effectiveSenderOnion, envelope.chainHash())
                     syncEngine.markAsReceived(messageId.toString())
                     sendMessageAck(effectiveSenderOnion, messageId)
@@ -3536,7 +3697,7 @@ class TorMessagingService private constructor(private val context: Context) {
             "react" -> {
                 val cleanEmoji = ctrl.emoji.trim().take(8)
                 val action = if (ctrl.reactionAction == "remove" || cleanEmoji.isEmpty()) "remove" else "add"
-                updateDirectReactionState(ctrl.targetMessageId, actorKey, cleanEmoji, action)
+                updateDirectReactionState(ctrl.targetMessageId, actorKey, cleanEmoji, action, ctrl.timestamp)
             }
             "edit" -> {
                 val cleanText = ctrl.text.trim()
@@ -3564,26 +3725,52 @@ class TorMessagingService private constructor(private val context: Context) {
                 _directEditedIdsFlow.update { it + target.id }
             }
             "delete" -> {
-                val target = messageRepository.getMessage(ctrl.targetMessageId) ?: return
-                if (target.isFromMe || target.contactId != contact.id) return
-                TorRichChatCodec.AegisShredder.shredPath(target.attachmentPath)
-                messageRepository.clearAttachmentAndUpdateText(target.id, TorRichChatCodec.DELETED_DIRECT_MESSAGE_TEXT)
-                runCatching { attachmentTransfer.abortIncomingForMessage(UUID.fromString(target.id)) }
-                synchronized(directRichLock) {
-                    directRichPrefs.edit().putBoolean("deleted:${target.id}", true).apply()
+                val targetId = ctrl.targetMessageId.takeIf { it.isNotBlank() } ?: return
+                val target = messageRepository.getMessage(targetId)
+                if (target != null && (target.isFromMe || target.contactId != contact.id)) return
+                if (target != null) {
+                    TorRichChatCodec.AegisShredder.shredPath(target.attachmentPath)
+                    messageRepository.clearAttachmentAndUpdateText(target.id, TorRichChatCodec.DELETED_DIRECT_MESSAGE_TEXT)
                 }
-                _directDeletedIdsFlow.update { it + target.id }
+                runCatching { attachmentTransfer.abortIncomingForMessage(UUID.fromString(targetId)) }
+                synchronized(directRichLock) {
+                    directRichPrefs.edit().putBoolean("deleted:$targetId", true).apply()
+                }
+                _directDeletedIdsFlow.update { it + targetId }
             }
             "shred_receipt" -> {
                 val target = messageRepository.getMessage(ctrl.targetMessageId) ?: return
                 if (!target.isFromMe || target.contactId != contact.id) return
+                if (TorRichChatCodec.parseAttachmentDescriptor(target.text)?.viewOnce == true) {
+                    TorRichChatCodec.AegisShredder.shredPath(target.attachmentPath)
+                    messageRepository.clearAttachmentAndUpdateText(target.id, target.text)
+                }
                 synchronized(directRichLock) {
                     directRichPrefs.edit().putBoolean("shred:${target.id}", true).apply()
                 }
                 _directShredReceiptsFlow.update { it + target.id }
                 messageRepository.markOutgoingReadForContact(contact, listOf(target.id))
                 messageQueue.markRead(target.id)
-                messageListener?.onDeliveryStatusChanged(target.id, OnionMessageProtocol.DeliveryState.READ)
+                messageListener.onDeliveryStatusChanged(target.id, OnionMessageProtocol.DeliveryState.READ)
+            }
+            "disappearing_timer" -> {
+                val ttlMs = ctrl.text.toLongOrNull()?.coerceIn(0L, 30L * 24 * 3600 * 1000L) ?: return
+                synchronized(directRichLock) {
+                    val editor = directRichPrefs.edit()
+                    if (ttlMs > 0L) editor.putLong("ttl:${contact.id}", ttlMs) else editor.remove("ttl:${contact.id}")
+                    editor.apply()
+                }
+                _contactDisappearingTtls.update { cur -> if (ttlMs > 0L) cur + (contact.id to ttlMs) else cur - contact.id }
+            }
+            "profile_request" -> {
+                synchronized(directRichLock) {
+                    directRichPrefs.edit()
+                        .remove("prof_sent:$actorKey")
+                        .remove("prof_hd_sent:$actorKey")
+                        .apply()
+                }
+                inFlightProfileSyncAt.remove(actorKey)
+                maybeSyncProfileToPeer(actorKey, forceIfChanged = true)
             }
         }
     }
@@ -4050,7 +4237,11 @@ class TorMessagingService private constructor(private val context: Context) {
         val ackedId = OnionMessageProtocol.getAckedMessageId(frame) ?: return
         val ackedKey = ackedId.toString()
         val queuedMessage = messageQueue.getQueuedMessage(ackedKey)
-        if (queuedMessage != null && !queuedMessage.completesUiMessage && queuedMessage.lazyFileSpec != null) {
+        if (queuedMessage != null &&
+            !queuedMessage.completesUiMessage &&
+            queuedMessage.lazyFileSpec != null &&
+            !pendingProfileHdAcks.containsKey(ackedKey)
+        ) {
             enqueueSenderChunkAck(ackedKey)
             return
         }
@@ -4067,6 +4258,17 @@ class TorMessagingService private constructor(private val context: Context) {
         messageQueue.markDelivered(ackedKey)
         syncEngine.markMessageDelivered(ackedKey)
         wakeQueueDispatcher()
+
+        pendingProfileTier1Acks.remove(ackedKey)?.let { (peerCanon, fp) ->
+            synchronized(directRichLock) {
+                directRichPrefs.edit().putString("prof_sent:$peerCanon", fp).apply()
+            }
+        }
+        pendingProfileHdAcks.remove(ackedKey)?.let { (peerCanon, hdHash) ->
+            synchronized(directRichLock) {
+                directRichPrefs.edit().putString("prof_hd_sent:$peerCanon", hdHash).apply()
+            }
+        }
 
         if (queuedMessage != null) {
             if (!queuedMessage.completesUiMessage) return
@@ -4168,10 +4370,20 @@ class TorMessagingService private constructor(private val context: Context) {
             _connectedPeers.update { it + canonical }
             contactManager.getContactByOnion(canonical)?.let { contact ->
                 messageListener?.onPeerOnline(contact)
+                if (contact.avatarPath.isNullOrBlank()) {
+                    requestPeerProfileIfMissing(contact.id)
+                }
             }
             maybeSyncProfileToPeer(canonical)
             scope.launch {
                 runCatching { groupMessaging.onPeerOnline(canonical) }
+            }
+        } else {
+            val prevProf = synchronized(directRichLock) {
+                directRichPrefs.getString("prof_sent:$canonical", null)
+            }
+            if (prevProf == null) {
+                maybeSyncProfileToPeer(canonical)
             }
         }
     }
@@ -4557,7 +4769,10 @@ class TorMessagingService private constructor(private val context: Context) {
         if (localKeyPair != null && peerPublicKey.size == 32) {
             val peerKey = peerPublicKeyHex?.lowercase() ?: fastHexEncode(peerPublicKey)
             val counter = directSendCounters
-                .getOrPut(peerKey) { java.util.concurrent.atomic.AtomicLong(0L) }
+                .getOrPut(peerKey) {
+                    // Seed above any prior process's ReplayWindow512 high-water mark after restarts/updates.
+                    java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis() shl 10)
+                }
                 .getAndIncrement()
             return com.seamless.android.crypto.AegisTorCrypto.sealDirectV2(
                 plaintext = frame.payload,

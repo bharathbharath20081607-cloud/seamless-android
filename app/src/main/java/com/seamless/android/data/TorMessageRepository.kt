@@ -129,6 +129,12 @@ class TorMessageRepository private constructor(context: Context) {
     fun getTotalUnreadCount(): Flow<Int> {
         return dao.getTotalUnreadCount()
     }
+
+    fun getUnreadCountsByContact(): Flow<Map<String, Int>> {
+        return dao.getUnreadCountsByContact().map { list ->
+            list.associate { it.contactId to it.unreadCount }
+        }
+    }
     
     /**
      * Mark messages as read
@@ -168,6 +174,27 @@ class TorMessageRepository private constructor(context: Context) {
 
     suspend fun clearAttachmentAndUpdateText(messageId: String, text: String) {
         dao.clearAttachmentAndUpdateText(messageId, text)
+    }
+
+    suspend fun updateContactNickname(contactId: String, nickname: String) {
+        if (nickname.isNotBlank()) dao.updateContactNickname(contactId, nickname)
+    }
+
+    suspend fun purgeExpiredForContact(
+        contact: OnionContactManager.OnionContact,
+        beforeTimestamp: Long
+    ): List<String> {
+        val aliases = addressAliases(contact.onionAddress)
+        val paths = dao.getExpiredAttachmentPathsForContact(contact.id, aliases, beforeTimestamp)
+        dao.deleteExpiredMessagesForContact(contact.id, aliases, beforeTimestamp)
+        return paths
+    }
+
+    suspend fun deleteConversationForContact(contact: OnionContactManager.OnionContact): List<String> {
+        val aliases = addressAliases(contact.onionAddress)
+        val paths = dao.getAttachmentPathsForContactIdentity(contact.id, aliases)
+        dao.deleteMessagesForContactIdentity(contact.id, aliases)
+        return paths
     }
     
     /**

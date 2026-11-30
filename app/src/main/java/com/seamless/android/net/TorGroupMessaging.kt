@@ -177,7 +177,9 @@ class TorGroupMessaging private constructor(context: Context) {
         val syncOffer: ChronoDagGroupSync.SyncOffer? = null,
         val syncRequest: ChronoDagGroupSync.SyncRequest? = null,
         val syncBatch: ChronoDagGroupSync.SyncBatch? = null,
-        val relayHops: Int = 0
+        val relayHops: Int = 0,
+        val avatarBase64: String? = null,
+        val avatarHash: String? = null
     )
 
     private data class DeliveryRecord(
@@ -259,6 +261,11 @@ class TorGroupMessaging private constructor(context: Context) {
 
     private val _shredReceiptsFlow = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
     val shredReceiptsFlow: StateFlow<Map<String, Set<String>>> = _shredReceiptsFlow.asStateFlow()
+
+    private val _groupAvatarsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
+    val groupAvatarsFlow: StateFlow<Map<String, String>> = _groupAvatarsFlow.asStateFlow()
+
+    private val groupAvatarDir by lazy { File(appContext.filesDir, "tor_group_avatars").apply { mkdirs() } }
 
     /** Group currently on screen; incoming messages for it do not notify. */
     @Volatile var visibleGroupId: String? = null
@@ -418,6 +425,7 @@ class TorGroupMessaging private constructor(context: Context) {
             val deleted = mutableSetOf<String>()
             val burned = mutableSetOf<String>()
             val shreds = mutableMapOf<String, Set<String>>()
+            val avatars = mutableMapOf<String, String>()
             prefs.all.forEach { (key, value) ->
                 when {
                     value == true && key.startsWith("edited:") -> edited.add(key.removePrefix("edited:"))
@@ -427,12 +435,16 @@ class TorGroupMessaging private constructor(context: Context) {
                         val set = value.split(',').filter { it.isNotBlank() }.toSet()
                         if (set.isNotEmpty()) shreds[key.removePrefix("shred:")] = set
                     }
+                    value is String && key.startsWith("gavatar:") && File(value).exists() -> {
+                        avatars[key.removePrefix("gavatar:")] = value
+                    }
                 }
             }
             _editedMessageIdsFlow.value = edited
             _deletedMessageIdsFlow.value = deleted
             _burnedMessageIdsFlow.value = burned
             _shredReceiptsFlow.value = shreds
+            _groupAvatarsFlow.value = avatars
         }
     }
 
@@ -618,15 +630,18 @@ class TorGroupMessaging private constructor(context: Context) {
             "Only a group admin can add members"
         }
         val currentAddresses = current.mapTo(mutableSetOf()) { canonical(it.memberOnionAddress) }
-        val currentWireMembers = current.mapNotNull { member ->
+        val currentWireMembers = current.map { member ->
             val memberCanon = canonical(member.memberOnionAddress)
             contacts.getContactByOnion(member.memberOnionAddress)?.toWireMember(
                 signingPubKey = chronoDag.getPinnedSigningKey(groupId, memberCanon)
             ) ?: me.takeIf { canonical(it.onionAddress) == memberCanon }
                 ?.toWireMember(signingPubKey = localSigningPublicKeyHex)
-        }
-        require(currentWireMembers.size == current.size) {
-            "Every group member must have verified contact information before adding members"
+                ?: WireMember(
+                    onionAddress = memberCanon,
+                    nickname = member.memberNickname,
+                    publicKey = "",
+                    signingPubKey = chronoDag.getPinnedSigningKey(groupId, memberCanon)
+                )
         }
         val newContacts = contactIds.mapNotNull { contacts.getContact(it) }
             .filter { canonical(it.onionAddress) !in currentAddresses && it.isEligibleForGroupMessaging() }
@@ -935,6 +950,118 @@ class TorGroupMessaging private constructor(context: Context) {
             .forEach { queue(it.onionAddress, payload) }
     }
 
+    suspend fun setGroupAvatar(groupId: String, sourceUri: android.net.Uri): Result<Unit> = runCatching {
+        val group = requireNotNull(groupDao.getGroup(groupId)) { "Group not found" }
+        val me = contacts.getMyContactInfo()
+        ensureLocalMembership(group, me)
+        val compressed = runCatching {
+            val optsBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            appContext.contentResolver.openInputStream(sourceUri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, optsBounds)
+            }
+            var sample = 1
+            while (optsBounds.outWidth / sample > 512 || optsBounds.outHeight / sample > 512) sample *= 2
+            val rawBmp = appContext.contentResolver.openInputStream(sourceUri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+            } ?: error("Unable to read image")
+            val side = minOf(rawBmp.width, rawBmp.height).coerceAtLeast(1)
+            val square = if (rawBmp.width != side || rawBmp.height != side) {
+                android.graphics.Bitmap.createBitmap(
+                    rawBmp,
+                    ((rawBmp.width - side) / 2).coerceAtLeast(0),
+                    ((rawBmp.height - side) / 2).coerceAtLeast(0),
+                    side,
+                    side
+                ).also { rawBmp.recycle() }
+            } else rawBmp
+            val fmt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                android.graphics.Bitmap.CompressFormat.WEBP
+            }
+            val out = ByteArrayOutputStream()
+            var resultBytes: ByteArray? = null
+            for (px in intArrayOf(160, 128, 96, 72)) {
+                val scaled = if (square.width != px || square.height != px) {
+                    android.graphics.Bitmap.createScaledBitmap(square, px, px, true)
+                } else square
+                for (q in intArrayOf(68, 52, 38, 24, 12)) {
+                    out.reset()
+                    scaled.compress(fmt, q, out)
+                    if (out.size() in 1..2_200) {
+                        resultBytes = out.toByteArray()
+                        break
+                    }
+                }
+                if (scaled !== square) scaled.recycle()
+                if (resultBytes != null) break
+            }
+            square.recycle()
+            resultBytes ?: error("Could not compress group photo")
+        }.getOrThrow()
+
+        val hash16 = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(compressed)
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        saveGroupAvatarBytes(groupId, hash16, compressed)
+
+        val b64 = android.util.Base64.encodeToString(compressed, android.util.Base64.NO_WRAP)
+        val myCanonical = canonical(me.onionAddress)
+        val eventId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val dagEv: ChronoDagGroupSync.SignedDagEvent
+        synchronized(prefsLock) {
+            dagEv = chronoDag.createAndRecordLocalEvent(
+                groupId = groupId,
+                privateKeyBytes = localSigningPrivateKey,
+                eventId = eventId,
+                type = "group_avatar",
+                authorCanonicalOnion = myCanonical,
+                timestamp = now,
+                payloadJson = gson.toJson(mapOf("avatarHash" to hash16, "avatarBase64" to b64))
+            )
+            persistDagStateLocked()
+        }
+        insertSystemBanner(groupId, "You updated the group photo")
+        val payload = encode(
+            WireEvent(
+                version = VERSION_V2,
+                type = "group_avatar",
+                groupId = groupId,
+                eventId = eventId,
+                epoch = dagEv.epoch,
+                eventTimestamp = now,
+                avatarHash = hash16,
+                avatarBase64 = b64,
+                authorSigningPubKey = localSigningPublicKeyHex,
+                dagEvent = dagEv,
+                relayHops = 1
+            )
+        )
+        groupDao.getMembersForGroupNow(groupId)
+            .filter { canonical(it.memberOnionAddress) != myCanonical }
+            .mapNotNull { contacts.getContactByOnion(it.memberOnionAddress) }
+            .filter { it.isEligibleForGroupMessaging() }
+            .forEach { queue(it.onionAddress, payload) }
+    }
+
+    private fun saveGroupAvatarBytes(groupId: String, hash16: String, bytes: ByteArray) {
+        val cleanHash = hash16.replace(Regex("[^a-f0-9]"), "").take(16).ifBlank { "av" }
+        val dest = File(groupAvatarDir, "grp_${groupId}_${cleanHash}.webp")
+        runCatching {
+            dest.writeBytes(bytes)
+            groupAvatarDir.listFiles()
+                ?.filter { it.name.startsWith("grp_${groupId}_") && it.name != dest.name }
+                ?.forEach { it.delete() }
+            synchronized(prefsLock) {
+                prefs.edit().putString("gavatar:$groupId", dest.absolutePath).apply()
+            }
+            _groupAvatarsFlow.update { it + (groupId to dest.absolutePath) }
+        }
+    }
+
     suspend fun purgeExpiredMessages(groupId: String) {
         val ttl = chronoDag.getDisappearingTtlMs(groupId)
         if (ttl <= 0L) return
@@ -942,7 +1069,7 @@ class TorGroupMessaging private constructor(context: Context) {
         if (cutoff <= 0L) return
         runCatching {
             val attachmentPaths = groupDao.getExpiredGroupAttachmentPaths(groupId, cutoff)
-            attachmentPaths.forEach { path -> runCatching { File(path).delete() } }
+            attachmentPaths.forEach { path -> TorRichChatCodec.AegisShredder.shredPath(path) }
             groupDao.deleteExpiredGroupMessages(groupId, cutoff)
         }
     }
@@ -955,10 +1082,12 @@ class TorGroupMessaging private constructor(context: Context) {
             if (msg.isFromMe && msg.attachmentPath != null) {
                 runCatching { messagingService.cancelOutgoingTransfers(msg.id, msg.attachmentPath) }
             }
-            msg.attachmentPath?.let { path ->
-                runCatching { File(path).delete() }
-            }
+            TorRichChatCodec.AegisShredder.shredPath(msg.attachmentPath)
         }
+        runCatching {
+            groupAvatarDir.listFiles()?.filter { it.name.startsWith("grp_${groupId}_") }?.forEach { it.delete() }
+        }
+        _groupAvatarsFlow.update { it - groupId }
         groupDao.deleteMessagesForGroup(groupId)
         groupDao.deleteMembersForGroup(groupId)
         groupDao.deleteGroupById(groupId)
@@ -966,7 +1095,7 @@ class TorGroupMessaging private constructor(context: Context) {
         pendingGroupEvents.remove(groupId)
         synchronized(prefsLock) {
             chronoDag.removeGroupState(groupId)
-            prefs.edit().remove("read:$groupId").apply()
+            prefs.edit().remove("read:$groupId").remove("gavatar:$groupId").apply()
             persistPendingEventsLocked()
             persistDagStateLocked()
         }
@@ -1065,22 +1194,21 @@ class TorGroupMessaging private constructor(context: Context) {
                 relayHops = 1
             )
         )
-        val expectedMembers = groupDao.getMembersForGroupNow(groupId)
+        val allOtherMembers = groupDao.getMembersForGroupNow(groupId)
             .filter { canonical(it.memberOnionAddress) != myCanonicalOnion }
-        if (expectedMembers.isEmpty()) {
+        if (allOtherMembers.isEmpty()) {
             groupDao.updateGroupMessageState(id, STATE_SENT)
             return@runCatching id
         }
-        val expectedCanonical = expectedMembers.mapTo(mutableSetOf()) { canonical(it.memberOnionAddress) }
-        val recipients = expectedMembers
+        val recipients = allOtherMembers
             .mapNotNull { contacts.getContactByOnion(it.memberOnionAddress) }
             .filter { it.isEligibleForGroupMessaging() }
         if (recipients.isEmpty()) {
             groupDao.updateGroupMessageState(id, STATE_FAILED)
             error("Verify group members before sending")
         }
-
-        val ineligibleCanonical = expectedCanonical - recipients.map { canonical(it.onionAddress) }.toSet()
+        val expectedCanonical = recipients.mapTo(mutableSetOf()) { canonical(it.onionAddress) }
+        val ineligibleCanonical = emptySet<String>()
         val plannedIds = recipients.associateWith { UUID.randomUUID() }
         val recipientToTransportId = plannedIds.entries.associate { (contact, uuid) ->
             canonical(contact.onionAddress) to uuid.toString()
@@ -1223,6 +1351,7 @@ class TorGroupMessaging private constructor(context: Context) {
         val now = System.currentTimeMillis()
         val dagEv: ChronoDagGroupSync.SignedDagEvent
         synchronized(prefsLock) {
+            chronoDag.scrubEventPayload(groupId, messageId)
             dagEv = chronoDag.createAndRecordLocalEvent(
                 groupId = groupId,
                 privateKeyBytes = localSigningPrivateKey,
@@ -1262,6 +1391,8 @@ class TorGroupMessaging private constructor(context: Context) {
         TorRichChatCodec.AegisShredder.shredPath(existing?.attachmentPath)
         groupDao.markGroupMessageDeleted(messageId, TorRichChatCodec.BURNED_CAPSULE_TEXT)
         synchronized(prefsLock) {
+            chronoDag.scrubEventPayload(groupId, messageId)
+            persistDagStateLocked()
             prefs.edit().putBoolean("burned:$messageId", true).apply()
         }
         _burnedMessageIdsFlow.update { it + messageId }
@@ -1405,6 +1536,7 @@ class TorGroupMessaging private constructor(context: Context) {
         }
 
         val parsed = parseMessageContent(existing.text)
+        val existingDagEv = synchronized(prefsLock) { chronoDag.getEvent(group.groupId, messageId) }
         val payload = encode(
             WireEvent(
                 version = VERSION_V2,
@@ -1416,9 +1548,11 @@ class TorGroupMessaging private constructor(context: Context) {
                 replyToSender = parsed.replyToSender,
                 replyToPreview = parsed.replyToPreview,
                 eventId = messageId,
-                epoch = chronoDag.getEpoch(group.groupId),
+                epoch = existingDagEv?.epoch ?: chronoDag.getEpoch(group.groupId),
                 eventTimestamp = existing.timestamp,
-                authorSigningPubKey = localSigningPublicKeyHex
+                authorSigningPubKey = localSigningPublicKeyHex,
+                dagEvent = existingDagEv,
+                relayHops = 1
             )
         )
         val plannedIds = recipients.associateWith { UUID.randomUUID() }
@@ -1669,22 +1803,21 @@ class TorGroupMessaging private constructor(context: Context) {
         )
 
         val myCanonicalOnion = canonical(me.onionAddress)
-        val expectedMembers = groupDao.getMembersForGroupNow(groupId)
+        val allOtherMediaMembers = groupDao.getMembersForGroupNow(groupId)
             .filter { canonical(it.memberOnionAddress) != myCanonicalOnion }
-        if (expectedMembers.isEmpty()) {
+        if (allOtherMediaMembers.isEmpty()) {
             groupDao.updateGroupMessageState(id, STATE_SENT)
             return@runCatching id
         }
-        val expectedCanonical = expectedMembers.mapTo(mutableSetOf()) { canonical(it.memberOnionAddress) }
-        val recipients = expectedMembers
+        val recipients = allOtherMediaMembers
             .mapNotNull { contacts.getContactByOnion(it.memberOnionAddress) }
             .filter { it.isEligibleForGroupMessaging() }
         if (recipients.isEmpty()) {
             groupDao.updateGroupMessageState(id, STATE_FAILED)
             error("Verify group members before sending media")
         }
-
-        val ineligibleCanonical = expectedCanonical - recipients.map { canonical(it.onionAddress) }.toSet()
+        val expectedCanonical = recipients.mapTo(mutableSetOf()) { canonical(it.onionAddress) }
+        val ineligibleCanonical = emptySet<String>()
         val plannedChunkIds = recipients.associateWith { UUID.randomUUID() }
         trackDelivery(
             groupMessageId = id,
@@ -1768,7 +1901,11 @@ class TorGroupMessaging private constructor(context: Context) {
             return false
         }
         val now = System.currentTimeMillis()
-        val safeTimestamp = minOf(timestamp, now).coerceAtLeast(0L)
+        val rawSafeTs = minOf(timestamp, now).coerceAtLeast(0L)
+        val unreadFloorTs = if (visibleGroupId != groupId) {
+            ((_lastReadAtFlow.value[groupId] ?: 0L) + 1L)
+        } else 0L
+        val safeTimestamp = minOf(maxOf(rawSafeTs, unreadFloorTs), now).coerceAtLeast(0L)
         val inserted = groupDao.insertGroupMessageIfAbsent(
             GroupMessageEntity(messageId, groupId, sender.onionAddress, sender.nickname, rowText, safeTimestamp, false, STATE_DELIVERED, previewPath, mimeType)
         )
@@ -1850,7 +1987,11 @@ class TorGroupMessaging private constructor(context: Context) {
             )
         }
         val now = System.currentTimeMillis()
-        val safeTimestamp = minOf(timestamp, now).coerceAtLeast(0L)
+        val rawSafeTs = minOf(timestamp, now).coerceAtLeast(0L)
+        val unreadFloorTs = if (visibleGroupId != groupId) {
+            ((_lastReadAtFlow.value[groupId] ?: 0L) + 1L)
+        } else 0L
+        val safeTimestamp = minOf(maxOf(rawSafeTs, unreadFloorTs), now).coerceAtLeast(0L)
         val inserted = groupDao.insertGroupMessageIfAbsent(
             GroupMessageEntity(messageId, groupId, sender.onionAddress, sender.nickname, rowText, safeTimestamp, false, STATE_DELIVERED, path, normalizedMime)
         )
@@ -2280,6 +2421,7 @@ class TorGroupMessaging private constructor(context: Context) {
         "shred_receipt" -> handleGroupShredReceipt(sender, event)
         "admin_promote" -> handleAdminPromote(sender, event)
         "disappearing" -> handleDisappearingTimer(sender, event)
+        "group_avatar" -> handleGroupAvatar(sender, event)
         "sync_offer" -> handleSyncOffer(sender, event)
         "sync_request" -> handleSyncRequest(sender, event)
         "sync_batch" -> handleSyncBatch(sender, event)
@@ -2693,19 +2835,19 @@ class TorGroupMessaging private constructor(context: Context) {
         return InboundResult.HANDLED
     }
 
-    private suspend fun handleGroupDelete(sender: OnionContactManager.OnionContact, event: WireEvent): InboundResult {
+    private suspend fun handleGroupAvatar(sender: OnionContactManager.OnionContact, event: WireEvent): InboundResult {
         if (!sender.isEligibleForGroupMessaging()) return InboundResult.REJECTED
-        val targetId = event.targetMessageId?.takeIf { isUuid(it) } ?: return InboundResult.REJECTED
         if (groupDao.getGroup(event.groupId) == null || !isGroupMember(event.groupId, sender.onionAddress)) {
             return InboundResult.REJECTED
         }
-        val existing = groupDao.getGroupMessage(targetId) ?: return InboundResult.HANDLED
-        if (existing.groupId != event.groupId) return InboundResult.REJECTED
+        val b64 = event.avatarBase64?.takeIf { it.isNotBlank() } ?: return InboundResult.REJECTED
+        val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+            ?.takeIf { it.size in 1..2_400 } ?: return InboundResult.REJECTED
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth !in 1..512 || bounds.outHeight !in 1..512) return InboundResult.REJECTED
+
         val senderCanon = canonical(sender.onionAddress)
-        val isAuthor = canonical(existing.senderOnionAddress) == senderCanon
-        if (!isAuthor && !isAdmin(event.groupId, senderCanon)) {
-            return InboundResult.REJECTED
-        }
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
             if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
@@ -2716,8 +2858,48 @@ class TorGroupMessaging private constructor(context: Context) {
                 persistDagStateLocked()
             }
         }
-        TorRichChatCodec.AegisShredder.shredPath(existing.attachmentPath)
-        groupDao.markGroupMessageDeleted(targetId, DELETED_MESSAGE_TEXT)
+        val hash16 = event.avatarHash?.takeIf { it.isNotBlank() } ?: "av"
+        saveGroupAvatarBytes(event.groupId, hash16, bytes)
+        insertSystemBanner(event.groupId, "${sender.nickname} updated the group photo")
+        if (newlyAccepted) {
+            maybeGossipSignedGroupEvent(senderCanon, event.groupId, event.dagEvent, event.relayHops)
+        }
+        return InboundResult.HANDLED
+    }
+
+    private suspend fun handleGroupDelete(sender: OnionContactManager.OnionContact, event: WireEvent): InboundResult {
+        if (!sender.isEligibleForGroupMessaging()) return InboundResult.REJECTED
+        val targetId = event.targetMessageId?.takeIf { isUuid(it) } ?: return InboundResult.REJECTED
+        if (groupDao.getGroup(event.groupId) == null || !isGroupMember(event.groupId, sender.onionAddress)) {
+            return InboundResult.REJECTED
+        }
+        val senderCanon = canonical(sender.onionAddress)
+        val existing = groupDao.getGroupMessage(targetId)
+        if (existing != null) {
+            if (existing.groupId != event.groupId) return InboundResult.REJECTED
+            val isAuthor = canonical(existing.senderOnionAddress) == senderCanon
+            if (!isAuthor && !isAdmin(event.groupId, senderCanon)) {
+                return InboundResult.REJECTED
+            }
+        }
+        var newlyAccepted = false
+        event.dagEvent?.let { dagEv ->
+            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
+                return InboundResult.REJECTED
+            }
+            synchronized(prefsLock) {
+                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
+                chronoDag.scrubEventPayload(event.groupId, targetId)
+                persistDagStateLocked()
+            }
+        } ?: synchronized(prefsLock) {
+            chronoDag.scrubEventPayload(event.groupId, targetId)
+            persistDagStateLocked()
+        }
+        existing?.let {
+            TorRichChatCodec.AegisShredder.shredPath(it.attachmentPath)
+            groupDao.markGroupMessageDeleted(targetId, DELETED_MESSAGE_TEXT)
+        }
         TorMessagingService.getInstance(appContext).abortIncomingGroupAttachment(targetId)
         synchronized(prefsLock) {
             prefs.edit().putBoolean("deleted:$targetId", true).apply()
@@ -2797,7 +2979,11 @@ class TorGroupMessaging private constructor(context: Context) {
 
         val now = System.currentTimeMillis()
         val rawTs = event.eventTimestamp ?: timestamp
-        val safeTimestamp = minOf(rawTs.coerceIn(now - 7 * 86_400_000L, now + MAX_CLOCK_SKEW_MS), now).coerceAtLeast(0L)
+        val rawSafeTs = minOf(rawTs.coerceIn(now - 7 * 86_400_000L, now + MAX_CLOCK_SKEW_MS), now).coerceAtLeast(0L)
+        val unreadFloorTs = if (visibleGroupId != event.groupId) {
+            ((_lastReadAtFlow.value[event.groupId] ?: 0L) + 1L)
+        } else 0L
+        val safeTimestamp = minOf(maxOf(rawSafeTs, unreadFloorTs), now).coerceAtLeast(0L)
         val canonicalId = event.groupMessageId.takeIf { isUuid(it) } ?: messageId
 
         val cleanBody = parseMessageContent(event.messageText).body
@@ -3072,7 +3258,11 @@ class TorGroupMessaging private constructor(context: Context) {
                 } else {
                     cleanBody
                 }
-                val safeTs = minOf(signed.timestamp.coerceIn(now - 7 * 86_400_000L, now + MAX_CLOCK_SKEW_MS), now)
+                val safeTsRaw = minOf(signed.timestamp.coerceIn(now - 7 * 86_400_000L, now + MAX_CLOCK_SKEW_MS), now)
+                val unreadFloorTs = if (visibleGroupId != group.groupId) {
+                    ((_lastReadAtFlow.value[group.groupId] ?: 0L) + 1L)
+                } else 0L
+                val safeTs = minOf(maxOf(safeTsRaw, unreadFloorTs), now).coerceAtLeast(0L)
                 val inserted = groupDao.insertGroupMessageIfAbsent(
                     GroupMessageEntity(
                         id = msgId,
@@ -3115,13 +3305,28 @@ class TorGroupMessaging private constructor(context: Context) {
             }
             "delete" -> {
                 val targetId = json.optString("targetMessageId").takeIf { isUuid(it) } ?: return
-                val existing = groupDao.getGroupMessage(targetId) ?: return
-                if (existing.groupId != group.groupId) return
-                if (canonical(existing.senderOnionAddress) != authorCanon && !isAdmin(group.groupId, authorCanon)) return
-                TorRichChatCodec.AegisShredder.shredPath(existing.attachmentPath)
-                groupDao.markGroupMessageDeleted(targetId, DELETED_MESSAGE_TEXT)
-                synchronized(prefsLock) { prefs.edit().putBoolean("deleted:$targetId", true).apply() }
+                val existing = groupDao.getGroupMessage(targetId)
+                if (existing != null) {
+                    if (existing.groupId != group.groupId) return
+                    if (canonical(existing.senderOnionAddress) != authorCanon && !isAdmin(group.groupId, authorCanon)) return
+                    TorRichChatCodec.AegisShredder.shredPath(existing.attachmentPath)
+                    groupDao.markGroupMessageDeleted(targetId, DELETED_MESSAGE_TEXT)
+                }
+                TorMessagingService.getInstance(appContext).abortIncomingGroupAttachment(targetId)
+                synchronized(prefsLock) {
+                    chronoDag.scrubEventPayload(group.groupId, targetId)
+                    persistDagStateLocked()
+                    prefs.edit().putBoolean("deleted:$targetId", true).apply()
+                }
                 _deletedMessageIdsFlow.update { it + targetId }
+            }
+            "group_avatar" -> {
+                val hash16 = json.optString("avatarHash", "av").takeIf { it.isNotBlank() } ?: "av"
+                val b64 = json.optString("avatarBase64")
+                val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+                if (bytes != null && bytes.size in 1..2_400) {
+                    saveGroupAvatarBytes(group.groupId, hash16, bytes)
+                }
             }
             "shred_receipt" -> {
                 val targetId = json.optString("targetMessageId").takeIf { isUuid(it) } ?: return

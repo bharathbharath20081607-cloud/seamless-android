@@ -1,10 +1,12 @@
 package com.seamless.android.ui.call
 
 import android.Manifest
+import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,6 +40,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -117,6 +120,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -133,6 +137,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.seamless.android.call.AudioRoute
 import com.seamless.android.call.CallTransportMode
 import com.seamless.android.call.GroupCallManager
+import com.seamless.android.ui.onion.AudioRoutePickerSheet
 import com.seamless.android.call.GroupCallParticipant
 import com.seamless.android.call.GroupCallReactionEvent
 import com.seamless.android.call.GroupCallSessionInfo
@@ -245,11 +250,13 @@ fun SeamlessGroupCallOverlay(modifier: Modifier = Modifier) {
     var pillOffsetX by remember { mutableFloatStateOf(0f) }
     var pillOffsetY by remember { mutableFloatStateOf(0f) }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .zIndex(32f)
     ) {
+        val maxPillX = (constraints.maxWidth.toFloat() * 0.35f).coerceAtLeast(48f)
+        val maxPillY = (constraints.maxHeight.toFloat() - 240f).coerceAtLeast(120f)
         AnimatedVisibility(
             visible = isMinimized,
             enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(200)),
@@ -259,11 +266,11 @@ fun SeamlessGroupCallOverlay(modifier: Modifier = Modifier) {
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
                 .offset { IntOffset(pillOffsetX.roundToInt(), pillOffsetY.roundToInt()) }
-                .pointerInput(Unit) {
+                .pointerInput(maxPillX, maxPillY) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
-                        pillOffsetX = (pillOffsetX + dragAmount.x).coerceIn(-120f, 120f)
-                        pillOffsetY = (pillOffsetY + dragAmount.y).coerceIn(0f, 950f)
+                        pillOffsetX = (pillOffsetX + dragAmount.x).coerceIn(-maxPillX, maxPillX)
+                        pillOffsetY = (pillOffsetY + dragAmount.y).coerceIn(0f, maxPillY)
                     }
                 }
         ) {
@@ -485,9 +492,15 @@ private fun ActiveGroupConferenceScreen(
     onToggleCamera: () -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isActivityInPip = remember(configuration, context) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (context as? Activity)?.isInPictureInPictureMode == true
+    }
     var showSecuritySheet by remember { mutableStateOf(false) }
     var showAdminLeaveDialog by remember { mutableStateOf(false) }
     var showReactionPicker by remember { mutableStateOf(false) }
+    var showAudioRouteSheet by remember { mutableStateOf(false) }
     var inspectedPeerOnion by remember { mutableStateOf<String?>(null) }
     var isLocalAdmin by remember(session.groupId) { mutableStateOf(false) }
 
@@ -541,6 +554,7 @@ private fun ActiveGroupConferenceScreen(
             .windowInsetsPadding(WindowInsets.navigationBars)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
+            if (!isActivityInPip) {
             // Top Glass Header
             Row(
                 modifier = Modifier
@@ -665,6 +679,7 @@ private fun ActiveGroupConferenceScreen(
             }
 
             Spacer(Modifier.height(10.dp))
+            }
 
             // Main Stage: 2-Peer Floating PiP OR Multi-Peer Spotlight OR Bento Grid + Floating Reaction Bursts
             Box(
@@ -853,6 +868,7 @@ private fun ActiveGroupConferenceScreen(
                 )
             }
 
+            if (!isActivityInPip) {
             // Bottom M3 Expressive Liquid-Glass Control Dock
             Row(
                 modifier = Modifier
@@ -954,7 +970,13 @@ private fun ActiveGroupConferenceScreen(
                     active = session.audioRoute == AudioRoute.SPEAKER || session.audioRoute == AudioRoute.BLUETOOTH,
                     activeColor = GrpSapphire,
                     activeIconTint = Color(0xFF06101B),
-                    onClick = { manager.cycleAudioRoute() }
+                    onClick = {
+                        if (session.availableAudioRoutes.size > 2) {
+                            showAudioRouteSheet = true
+                        } else {
+                            manager.cycleAudioRoute()
+                        }
+                    }
                 )
 
                 ConferenceDockButton(
@@ -1002,7 +1024,20 @@ private fun ActiveGroupConferenceScreen(
                     Text("Leave", color = GrpDanger, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
+            }
         }
+    }
+
+    if (showAudioRouteSheet) {
+        AudioRoutePickerSheet(
+            availableRoutes = session.availableAudioRoutes,
+            currentRoute = session.audioRoute,
+            bluetoothDeviceName = manager.getConnectedBluetoothName(),
+            onSelectRoute = { route ->
+                manager.setAudioRoute(route)
+            },
+            onDismiss = { showAudioRouteSheet = false }
+        )
     }
 
     // Per-Participant Audio Boost (0-200%) & Connection Sheet

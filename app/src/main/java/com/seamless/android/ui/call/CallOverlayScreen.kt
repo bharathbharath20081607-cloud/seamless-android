@@ -1,9 +1,11 @@
 package com.seamless.android.ui.call
 
 import android.Manifest
+import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -121,6 +123,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -146,6 +149,7 @@ import com.seamless.android.call.CallSessionInfo
 import com.seamless.android.call.CallState
 import com.seamless.android.call.CallTransportMode
 import com.seamless.android.call.SeamlessCallManager
+import com.seamless.android.ui.onion.AudioRoutePickerSheet
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -302,11 +306,16 @@ fun SeamlessCallOverlay(modifier: Modifier = Modifier) {
         displaySession.state != CallState.ENDED
     val isFullScreen = isOverlayVisible && !isMinimized
 
-    Box(
+    var miniOffsetX by remember { mutableStateOf(0f) }
+    var miniOffsetY by remember { mutableStateOf(0f) }
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .zIndex(30f)
     ) {
+        val maxDragX = (constraints.maxWidth.toFloat() * 0.35f).coerceAtLeast(48f)
+        val maxDragY = (constraints.maxHeight.toFloat() - 240f).coerceAtLeast(120f)
         AnimatedVisibility(
             visible = isMinimized,
             enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(220)),
@@ -315,6 +324,14 @@ fun SeamlessCallOverlay(modifier: Modifier = Modifier) {
                 .align(Alignment.TopCenter)
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
+                .offset { IntOffset(miniOffsetX.roundToInt(), miniOffsetY.roundToInt()) }
+                .pointerInput(maxDragX, maxDragY) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        miniOffsetX = (miniOffsetX + dragAmount.x).coerceIn(-maxDragX, maxDragX)
+                        miniOffsetY = (miniOffsetY + dragAmount.y).coerceIn(0f, maxDragY)
+                    }
+                }
         ) {
             MinimizedCallBanner(
                 session = displaySession,
@@ -732,6 +749,11 @@ private fun FullScreenCallView(
     onRefreshRoute: () -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isActivityInPip = remember(configuration, context) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (context as? Activity)?.isInPictureInPictureMode == true
+    }
     val callHaptics = rememberCallHaptics()
     val view = LocalView.current
     val density = LocalDensity.current
@@ -1038,7 +1060,7 @@ private fun FullScreenCallView(
 
         // ── Layer 3: Draggable Magnetic Spring PiP Card ──
         AnimatedVisibility(
-            visible = showPip,
+            visible = showPip && !isActivityInPip,
             enter = scaleIn(spring(dampingRatio = 0.72f, stiffness = 360f)) + fadeIn(tween(220)),
             exit = scaleOut(tween(180)) + fadeOut(tween(180)),
             modifier = Modifier.fillMaxSize()
@@ -1084,7 +1106,7 @@ private fun FullScreenCallView(
 
         // ── Layer 4A: Compact Top Pill when Video HUD Auto-Hides ──
         AnimatedVisibility(
-            visible = isImmersiveActiveVideo && !isHudVisible,
+            visible = isImmersiveActiveVideo && !isHudVisible && !isActivityInPip,
             enter = fadeIn(tween(220)) + slideInVertically { -it },
             exit = fadeOut(tween(180)) + slideOutVertically { -it },
             modifier = Modifier
@@ -1109,7 +1131,7 @@ private fun FullScreenCallView(
 
         // ── Layer 4B: Full HUD Overlay ──
         AnimatedVisibility(
-            visible = !isImmersiveActiveVideo || isHudVisible,
+            visible = (!isImmersiveActiveVideo || isHudVisible) && !isActivityInPip,
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(220)),
             modifier = Modifier.fillMaxSize()
@@ -3521,6 +3543,8 @@ private fun ActiveCallControlDock(
     val callHaptics = rememberCallHaptics()
     val view = LocalView.current
     val audioRoute by callManager.audioRouteFlow.collectAsState()
+    val availableRoutes by callManager.availableAudioRoutesFlow.collectAsState()
+    var showAudioRouteSheet by remember { mutableStateOf(false) }
     val audioRouteIcon = when (audioRoute) {
         AudioRoute.SPEAKER -> Icons.AutoMirrored.Rounded.VolumeUp
         AudioRoute.BLUETOOTH -> Icons.Rounded.BluetoothAudio
@@ -3691,8 +3715,12 @@ private fun ActiveCallControlDock(
                         activeLabelColor = TextPlatinum,
                         buttonSize = 60,
                         onClick = {
-                            if (audioRouteEngaged) callHaptics.toggleOff(view) else callHaptics.toggleOn(view)
-                            onToggleSpeaker()
+                            if (availableRoutes.size > 2) {
+                                showAudioRouteSheet = true
+                            } else {
+                                if (audioRouteEngaged) callHaptics.toggleOff(view) else callHaptics.toggleOn(view)
+                                onToggleSpeaker()
+                            }
                         }
                     )
                     CallControlItem(
@@ -3800,8 +3828,12 @@ private fun ActiveCallControlDock(
                         activeLabelColor = TextPlatinum,
                         buttonSize = 52,
                         onClick = {
-                            if (audioRouteEngaged) callHaptics.toggleOff(view) else callHaptics.toggleOn(view)
-                            onToggleSpeaker()
+                            if (availableRoutes.size > 2) {
+                                showAudioRouteSheet = true
+                            } else {
+                                if (audioRouteEngaged) callHaptics.toggleOff(view) else callHaptics.toggleOn(view)
+                                onToggleSpeaker()
+                            }
                         }
                     )
                     CallControlItem(
@@ -3862,6 +3894,18 @@ private fun ActiveCallControlDock(
                 letterSpacing = 0.4.sp
             )
         }
+    }
+
+    if (showAudioRouteSheet) {
+        AudioRoutePickerSheet(
+            availableRoutes = availableRoutes,
+            currentRoute = audioRoute,
+            bluetoothDeviceName = callManager.getConnectedBluetoothName(),
+            onSelectRoute = { route ->
+                callManager.setAudioRoute(route)
+            },
+            onDismiss = { showAudioRouteSheet = false }
+        )
     }
 }
 

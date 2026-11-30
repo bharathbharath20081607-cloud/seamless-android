@@ -293,7 +293,8 @@ class ChronoDagGroupSync {
         val pinnedSigningKeys: MutableMap<String, String> = mutableMapOf(),
         var epochSecretHex: String = "",
         val admins: MutableSet<String> = mutableSetOf(),
-        var disappearingTtlMs: Long = 0L
+        var disappearingTtlMs: Long = 0L,
+        val scrubbedEventIds: LinkedHashSet<String> = linkedSetOf()
     )
 
     private data class PersistedDagState(
@@ -311,7 +312,8 @@ class ChronoDagGroupSync {
         val pinnedSigningKeys: Map<String, String> = emptyMap(),
         val epochSecretHex: String = "",
         val admins: List<String> = emptyList(),
-        val disappearingTtlMs: Long = 0L
+        val disappearingTtlMs: Long = 0L,
+        val scrubbedEventIds: List<String> = emptyList()
     )
 
     private val lock = Any()
@@ -437,7 +439,7 @@ class ChronoDagGroupSync {
         if (existingPinned != null && !existingPinned.equals(event.authorSigningPubKey, ignoreCase = true)) {
             return false
         }
-        if (snap.events.containsKey(event.eventId)) {
+        if (snap.events.containsKey(event.eventId) || event.eventId in snap.scrubbedEventIds) {
             return false
         }
         snap.pinnedSigningKeys[normalizedAuthor] = event.authorSigningPubKey.trim().lowercase()
@@ -463,7 +465,22 @@ class ChronoDagGroupSync {
     }
 
     fun hasEvent(groupId: String, eventId: String): Boolean = synchronized(lock) {
-        groups[groupId]?.events?.containsKey(eventId) == true
+        val snap = groups[groupId] ?: return@synchronized false
+        snap.events.containsKey(eventId) || eventId in snap.scrubbedEventIds
+    }
+
+    fun getEvent(groupId: String, eventId: String): SignedDagEvent? = synchronized(lock) {
+        groups[groupId]?.events?.get(eventId)
+    }
+
+    fun scrubEventPayload(groupId: String, eventId: String) = synchronized(lock) {
+        val snap = groups[groupId] ?: return@synchronized
+        snap.events.remove(eventId)
+        snap.scrubbedEventIds.add(eventId)
+        while (snap.scrubbedEventIds.size > MAX_DAG_EVENTS_PER_GROUP) {
+            val oldest = snap.scrubbedEventIds.firstOrNull() ?: break
+            snap.scrubbedEventIds.remove(oldest)
+        }
     }
 
     fun markControlEventSeen(eventId: String): Boolean = synchronized(lock) {
@@ -618,7 +635,8 @@ class ChronoDagGroupSync {
                     pinnedSigningKeys = snap.pinnedSigningKeys.toMap(),
                     epochSecretHex = snap.epochSecretHex,
                     admins = snap.admins.toList(),
-                    disappearingTtlMs = snap.disappearingTtlMs
+                    disappearingTtlMs = snap.disappearingTtlMs,
+                    scrubbedEventIds = snap.scrubbedEventIds.toList()
                 )
             },
             tombstonedGroups = tombstonedGroups.toList(),
@@ -646,6 +664,7 @@ class ChronoDagGroupSync {
                 )
                 pg.heads.takeLast(MAX_HEADS).forEach { snap.heads.add(it) }
                 pg.events.takeLast(MAX_DAG_EVENTS_PER_GROUP).forEach { ev -> snap.events[ev.eventId] = ev }
+                pg.scrubbedEventIds.takeLast(MAX_DAG_EVENTS_PER_GROUP).forEach { snap.scrubbedEventIds.add(it) }
                 snap.pinnedSigningKeys.putAll(pg.pinnedSigningKeys)
                 snap.admins.addAll(pg.admins.map { it.trim().lowercase() }.filter { it.isNotBlank() })
                 groups[pg.groupId] = snap

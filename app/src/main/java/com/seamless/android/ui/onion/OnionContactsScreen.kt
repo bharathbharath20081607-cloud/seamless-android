@@ -6,7 +6,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.Manifest
+import android.app.NotificationManager
 import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -16,10 +20,13 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,11 +36,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,14 +56,18 @@ import androidx.compose.ui.platform.LocalView
 import com.seamless.android.ui.call.rememberCallHaptics
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Report
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
@@ -65,6 +78,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -120,6 +135,7 @@ import com.seamless.android.net.TorMessagingService
 import com.seamless.android.net.TorGroupMessaging
 import com.seamless.android.service.TorForegroundService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
@@ -151,6 +167,25 @@ fun OnionContactsScreen(
     val connectedPeers by messagingService.connectedPeersFlow.collectAsState()
     val hiddenStatus by hiddenServiceManager.statusFlow.collectAsState()
     val recentMessages by messageRepository.getRecentConversations().collectAsState(initial = emptyList())
+    val unreadByContact by messageRepository.getUnreadCountsByContact().collectAsState(initial = emptyMap())
+    val disappearingTtls by messagingService.contactDisappearingTtlsFlow.collectAsState()
+    val canonicalConnectedPeers = remember(connectedPeers) {
+        connectedPeers.map { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }.toSet()
+    }
+    val groupMessaging = remember { TorGroupMessaging.getInstance(context) }
+    val groupDao = remember { AppDatabase.getDatabase(context).groupDao() }
+    val allGroups by remember { groupDao.getGroupsOrderedByRecentActivity() }.collectAsState(initial = emptyList())
+    val groupLastRead by groupMessaging.lastReadAtFlow.collectAsState()
+    var totalGroupUnreads by remember { mutableStateOf(0) }
+    LaunchedEffect(allGroups, groupLastRead) {
+        var sum = 0
+        allGroups.forEach { grp ->
+            val floor = groupLastRead[grp.groupId] ?: groupMessaging.lastReadAt(grp.groupId)
+            sum += runCatching { groupDao.getUnreadCount(grp.groupId, floor).first() }.getOrDefault(0)
+        }
+        totalGroupUnreads = sum
+    }
+    val totalDirectUnreads = remember(unreadByContact) { unreadByContact.values.sum() }
     val activeGroupRooms by com.seamless.android.call.GroupCallManager.getInstance(context)
         .activeRoomsByGroupFlow.collectAsState()
     val userProfile by com.seamless.android.profile.ProfileManager.getInstance(context)
@@ -162,6 +197,9 @@ fun OnionContactsScreen(
     var showQrInput by remember { mutableStateOf(false) }
     var showCreateGroup by remember { mutableStateOf(false) }
     var quickViewContact by remember { mutableStateOf<OnionContactManager.OnionContact?>(null) }
+    var actionSheetContact by remember { mutableStateOf<OnionContactManager.OnionContact?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var contactFilter by remember { mutableStateOf("All") }
     var fullscreenProfileSpec by remember { mutableStateOf<ProfilePreviewSpec?>(null) }
     var pendingQuickCall by remember { mutableStateOf<Pair<OnionContactManager.OnionContact, Boolean>?>(null) }
     val callManager = remember { com.seamless.android.call.SeamlessCallManager.getInstance(context) }
@@ -237,6 +275,13 @@ fun OnionContactsScreen(
     var bannerDismissed by remember { mutableStateOf(false) }
     var notifHealthy by remember { mutableStateOf(com.seamless.android.util.TorReliabilityHelper.isTorChannelAudible(context)) }
     var batteryHealthy by remember { mutableStateOf(com.seamless.android.util.TorReliabilityHelper.isBatteryOptimizationIgnored(context)) }
+    var fullScreenIntentHealthy by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                    ?.canUseFullScreenIntent() != false
+        )
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -250,6 +295,9 @@ fun OnionContactsScreen(
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 notifHealthy = com.seamless.android.util.TorReliabilityHelper.isTorChannelAudible(context)
                 batteryHealthy = com.seamless.android.util.TorReliabilityHelper.isBatteryOptimizationIgnored(context)
+                fullScreenIntentHealthy = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                    (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                        ?.canUseFullScreenIntent() != false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -363,9 +411,26 @@ fun OnionContactsScreen(
                             onTabChanged(index)
                         },
                         text = {
-                            if (index == 1 && activeGroupRooms.isNotEmpty()) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(label)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(label)
+                                val tabUnread = if (index == 0) totalDirectUnreads else totalGroupUnreads
+                                if (tabUnread > 0) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(OnionUi.AccentBlue)
+                                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    ) {
+                                        Text(
+                                            if (tabUnread > 99) "99+" else tabUnread.toString(),
+                                            color = OnionUi.OnPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
+                                }
+                                if (index == 1 && activeGroupRooms.isNotEmpty()) {
                                     Spacer(Modifier.width(6.dp))
                                     Box(
                                         modifier = Modifier
@@ -381,8 +446,6 @@ fun OnionContactsScreen(
                                         )
                                     }
                                 }
-                            } else {
-                                Text(label)
                             }
                         },
                         icon = {
@@ -398,7 +461,7 @@ fun OnionContactsScreen(
                 }
             }
 
-            if (!bannerDismissed && (!notifHealthy || !batteryHealthy)) {
+            if (!bannerDismissed && (!notifHealthy || !batteryHealthy || !fullScreenIntentHealthy)) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -432,6 +495,8 @@ fun OnionContactsScreen(
                                         "Enable alerts & background sync"
                                     } else if (!notifHealthy) {
                                         "Tor message alerts are muted"
+                                    } else if (!fullScreenIntentHealthy) {
+                                        "Allow incoming lockscreen calls"
                                     } else {
                                         "Keep Tor alive in background"
                                     },
@@ -441,6 +506,8 @@ fun OnionContactsScreen(
                                 Text(
                                     text = if (!notifHealthy) {
                                         "Allow sound & lockscreen banners so new Tor messages never arrive silently."
+                                    } else if (!fullScreenIntentHealthy) {
+                                        "Android 14+ requires full-screen call permission so incoming calls ring over your lockscreen."
                                     } else {
                                         "Disable battery restrictions to receive Tor messages & calls reliably."
                                     },
@@ -505,6 +572,27 @@ fun OnionContactsScreen(
                                     )
                                 }
                             }
+                            if (!fullScreenIntentHealthy && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(
+                                                    Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                                    Uri.parse("package:${context.packageName}")
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "Allow Call Lockscreen",
+                                        color = OnionUi.Accent,
+                                        style = androidx.compose.material3.MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -520,24 +608,120 @@ fun OnionContactsScreen(
                             onRetry = { scope.launch { messagingService.start() } }
                         )
                     } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            items(contacts, key = { it.id }) { contact ->
-                                val lastMessage = recentMessages.firstOrNull {
-                                    it.contactId == contact.id || it.contactOnionAddress == contact.onionAddress
+                        val recentByContact = remember(recentMessages) {
+                            recentMessages.associateBy { it.contactId }
+                        }
+                        val sortedContacts = remember(contacts, recentByContact, unreadByContact, canonicalConnectedPeers, searchQuery, contactFilter) {
+                            val needle = searchQuery.trim().lowercase()
+                            contacts
+                                .filter { contact ->
+                                    val unread = unreadByContact[contact.id] ?: 0
+                                    val canon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress)
+                                    val online = canonicalConnectedPeers.contains(canon)
+                                    val matchesQuery = needle.isBlank() ||
+                                        contact.nickname.lowercase().contains(needle) ||
+                                        contact.onionAddress.lowercase().contains(needle)
+                                    val matchesFilter = when (contactFilter) {
+                                        "Unread" -> unread > 0
+                                        "Online" -> online
+                                        "Favorites" -> contact.isFavorite
+                                        else -> true
+                                    }
+                                    matchesQuery && matchesFilter
                                 }
-                                ContactCard(
-                                    contact = contact,
-                                    lastMessage = lastMessage,
-                                    isOnline = connectedPeers.contains(contact.onionAddress),
-                                    onAvatarClick = {
-                                        quickViewContact = contact
-                                    },
-                                    onClick = { onContactClick(contact) }
+                                .sortedWith(
+                                    compareByDescending<OnionContactManager.OnionContact> { it.isFavorite }
+                                        .thenByDescending { c ->
+                                            val lastTs = recentByContact[c.id]?.timestamp ?: 0L
+                                            maxOf(lastTs, c.lastSeenOnline, c.addedAt)
+                                        }
                                 )
+                        }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    placeholder = { Text("Search contacts or .onion address…", fontSize = 13.sp) },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    },
+                                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                                        {
+                                            IconButton(onClick = { searchQuery = "" }) {
+                                                Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    } else null,
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf("All", "Unread", "Online", "Favorites").forEach { filter ->
+                                        val isSelected = contactFilter == filter
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = { contactFilter = filter },
+                                            label = { Text(filter, fontSize = 12.sp) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = OnionUi.AccentBlue.copy(alpha = 0.18f),
+                                                selectedLabelColor = OnionUi.AccentBlue
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            if (sortedContacts.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(28.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "No matching contacts for \"$contactFilter\" filter.",
+                                        color = OnionUi.TextSecondary,
+                                        fontSize = 14.sp
+                                    )
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    items(sortedContacts, key = { it.id }) { contact ->
+                                        val lastMessage = recentByContact[contact.id] ?: recentMessages.firstOrNull {
+                                            it.contactOnionAddress == contact.onionAddress
+                                        }
+                                        val canon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress)
+                                        val unread = unreadByContact[contact.id] ?: 0
+                                        ContactCard(
+                                            contact = contact,
+                                            lastMessage = lastMessage,
+                                            isOnline = canonicalConnectedPeers.contains(canon),
+                                            unreadCount = unread,
+                                            disappearingTtlMs = disappearingTtls[contact.id] ?: 0L,
+                                            onAvatarClick = {
+                                                messagingService.requestPeerProfileIfMissing(contact.id)
+                                                quickViewContact = contact
+                                            },
+                                            onLongClick = { actionSheetContact = contact },
+                                            onClick = { onContactClick(contact) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -597,12 +781,17 @@ fun OnionContactsScreen(
         CreateGroupSheet(
             contacts = contacts,
             onDismiss = { showCreateGroup = false },
-            onCreate = { name, invitees ->
+            onCreate = { name, invitees, avatarUri ->
                 if (name.isBlank()) return@CreateGroupSheet
                 showCreateGroup = false
                 scope.launch {
-                    TorGroupMessaging.getInstance(context).createGroup(name, invitees)
-                        .onSuccess { onGroupClick(it) }
+                    groupMessaging.createGroup(name, invitees)
+                        .onSuccess { created ->
+                            if (avatarUri != null) {
+                                groupMessaging.setGroupAvatar(created.groupId, avatarUri)
+                            }
+                            onGroupClick(created)
+                        }
                         .onFailure {
                             Toast.makeText(
                                 context,
@@ -615,8 +804,10 @@ fun OnionContactsScreen(
         )
     }
 
-    quickViewContact?.let { target ->
-        val online = connectedPeers.contains(target.onionAddress)
+    quickViewContact?.let { selectedTarget ->
+        val target = contacts.find { it.id == selectedTarget.id } ?: selectedTarget
+        val canonTarget = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(target.onionAddress)
+        val online = canonicalConnectedPeers.contains(canonTarget)
         val subtitle = if (online) "Online · End-to-End Encrypted" else "End-to-End Encrypted"
         WhatsAppProfileQuickDialog(
             spec = ProfilePreviewSpec(
@@ -664,6 +855,108 @@ fun OnionContactsScreen(
             avatarId = spec.avatarId,
             onDismiss = { fullscreenProfileSpec = null }
         )
+    }
+
+    actionSheetContact?.let { selectedTarget ->
+        val target = contacts.find { it.id == selectedTarget.id } ?: selectedTarget
+        val unread = unreadByContact[target.id] ?: 0
+        ModalBottomSheet(
+            onDismissRequest = { actionSheetContact = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = OnionUi.CanvasRaised,
+            contentColor = OnionUi.TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OnionAvatar(
+                        label = target.nickname,
+                        online = false,
+                        avatarId = target.avatarId,
+                        size = 42.dp,
+                        avatarPath = target.avatarPath
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(target.nickname, color = OnionUi.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text(
+                            target.onionAddress.take(18) + "…",
+                            color = OnionUi.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                HubActionRow(
+                    icon = Icons.Default.Star,
+                    label = if (target.isFavorite) "Unpin from Favorites" else "Pin to Favorites",
+                    tint = if (target.isFavorite) Color(0xFFFFC107) else OnionUi.TextPrimary
+                ) {
+                    actionSheetContact = null
+                    scope.launch { contactManager.toggleFavorite(target.id) }
+                }
+                if (unread > 0) {
+                    HubActionRow(
+                        icon = Icons.Default.Check,
+                        label = "Mark Chat as Read ($unread)",
+                        tint = OnionUi.Online
+                    ) {
+                        actionSheetContact = null
+                        scope.launch { messagingService.markContactReadAndSendReceipts(target) }
+                    }
+                }
+                HubActionRow(
+                    icon = Icons.Default.Refresh,
+                    label = "Clear Chat History",
+                    tint = OnionUi.Warning
+                ) {
+                    actionSheetContact = null
+                    scope.launch {
+                        messagingService.clearConversationCompletely(target.id)
+                        Toast.makeText(context, "Conversation shredded", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                HubActionRow(
+                    icon = Icons.Default.Delete,
+                    label = "Remove Contact & Shred Keys",
+                    tint = OnionUi.Danger
+                ) {
+                    actionSheetContact = null
+                    scope.launch {
+                        messagingService.removeContactCompletely(target.id)
+                        Toast.makeText(context, "Contact removed", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HubActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(OnionUi.Surface)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(label, color = tint, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
     }
 }
 
@@ -718,12 +1011,16 @@ private fun EmptyContactsView(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ContactCard(
     contact: OnionContactManager.OnionContact,
     lastMessage: TorMessageEntity?,
     isOnline: Boolean,
+    unreadCount: Int = 0,
+    disappearingTtlMs: Long = 0L,
     onAvatarClick: () -> Unit = {},
+    onLongClick: () -> Unit = {},
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
@@ -754,12 +1051,14 @@ private fun ContactCard(
         }
     }
     val trust = contact.effectiveTrustState()
-    val hasUnread = lastMessage != null && !lastMessage.isFromMe && lastMessage.readAt == null
+    val hasUnread = unreadCount > 0 || (lastMessage != null && !lastMessage.isFromMe && lastMessage.readAt == null)
+    val badgeCount = if (unreadCount > 0) unreadCount else if (hasUnread) 1 else 0
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .clip(OnionUi.Corner)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         shape = OnionUi.Corner,
         colors = CardDefaults.cardColors(containerColor = OnionUi.Surface),
         border = androidx.compose.foundation.BorderStroke(
@@ -800,6 +1099,24 @@ private fun ContactCard(
                     )
                     Spacer(Modifier.width(5.dp))
                     TrustBadgeIcon(trust)
+                    if (contact.isFavorite) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Default.Star,
+                            contentDescription = "Favorite",
+                            tint = Color(0xFFFFC107),
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    if (disappearingTtlMs > 0L) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Default.HourglassTop,
+                            contentDescription = "Disappearing messages active",
+                            tint = OnionUi.AccentBlue,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
                     lastMessage?.let { msg ->
                         Text(
@@ -836,14 +1153,22 @@ private fun ContactCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (hasUnread) {
+                    if (badgeCount > 0) {
                         Spacer(Modifier.width(6.dp))
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
                                 .clip(CircleShape)
                                 .background(OnionUi.AccentBlue)
-                        )
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                                color = OnionUi.OnPrimary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                     }
                 }
             }
@@ -1192,9 +1517,11 @@ private fun getServiceStatusText(
 }
 
 @Composable
-private fun QrScannerScreen(
+internal fun QrScannerScreen(
     onScanResult: (String) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    title: String = "Scan Tor Contact",
+    hint: String = "Point the camera at a Seamless contact QR"
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1250,7 +1577,7 @@ private fun QrScannerScreen(
     Dialog(onDismissRequest = onCancel) {
         Surface(shape = OnionUi.Corner, color = OnionUi.Surface) {
             Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Scan Tor Contact", color = OnionUi.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                Text(title, color = OnionUi.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 20.sp)
                 Spacer(Modifier.height(12.dp))
                 if (hasCameraPermission && !manualEntry) {
                     Box(Modifier.size(280.dp).clip(OnionUi.Corner).background(Color.Black)) {
@@ -1259,7 +1586,7 @@ private fun QrScannerScreen(
                             modifier = Modifier.fillMaxSize()
                         )
                         Text(
-                            "Point the camera at a Seamless contact QR",
+                            hint,
                             color = Color.White,
                             fontSize = 12.sp,
                             modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)

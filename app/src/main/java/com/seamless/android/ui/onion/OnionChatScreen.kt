@@ -28,6 +28,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.*
@@ -42,7 +43,12 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
 import androidx.core.content.ContextCompat
 import com.seamless.android.ui.call.rememberCallHaptics
 import androidx.compose.material3.*
@@ -70,6 +76,7 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.seamless.android.data.AppDatabase
 import com.seamless.android.data.TorMessageEntity
 import com.seamless.android.data.TorMessageRepository
 import com.seamless.android.net.OnionContactManager
@@ -77,10 +84,13 @@ import com.seamless.android.net.OnionMessageProtocol
 import com.seamless.android.net.TorManager
 import com.seamless.android.net.TorContactTrustState
 import com.seamless.android.net.TorAttachmentTransfer
+import com.seamless.android.net.TorGroupMessaging
 import com.seamless.android.net.TorMessagingService
 import com.seamless.android.net.TorRichChatCodec
 import com.seamless.android.service.TorForegroundService
 import com.seamless.android.ui.theme.tactilePress
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -89,6 +99,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * OnionChatScreen - Direct P2P chat with a contact via Tor hidden services
@@ -115,16 +126,35 @@ fun OnionChatScreen(
     val contactManager = remember { OnionContactManager.getInstance(context) }
     val allContacts by contactManager.contactsFlow.collectAsState()
     val liveContact = remember(allContacts, contact) {
-        allContacts.firstOrNull { it.id == contact.id } ?: contact
+        val targetCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress)
+        allContacts.firstOrNull {
+            it.id == contact.id ||
+                (targetCanon.isNotBlank() && OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == targetCanon)
+        } ?: contact
     }
     val serviceState by messagingService.serviceState.collectAsState()
     val torStatus by messagingService.torStatus.collectAsState()
     val connectedPeers by messagingService.connectedPeersFlow.collectAsState()
     val lanPeers by messagingService.lanPeersFlow.collectAsState()
     val typingPeers by messagingService.typingPeersFlow.collectAsState()
-    val isPeerOnline = connectedPeers.contains(contact.onionAddress) || lanPeers.contains(contact.onionAddress)
-    val isPeerTyping = typingPeers.contains(contact.onionAddress)
-    val contactAddressReady = !contact.requiresRendezvous()
+    val liveCanonicalOnion = remember(liveContact.onionAddress) {
+        OnionContactManager.OnionContact.canonicalizeOnionEndpoint(liveContact.onionAddress)
+    }
+    val isPeerOnline = remember(connectedPeers, lanPeers, liveCanonicalOnion, liveContact.onionAddress) {
+        connectedPeers.any {
+            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == liveCanonicalOnion
+        } || lanPeers.any {
+            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == liveCanonicalOnion
+        } || connectedPeers.contains(liveContact.onionAddress) || lanPeers.contains(liveContact.onionAddress)
+    }
+    val isPeerTyping = remember(typingPeers, liveCanonicalOnion, liveContact.onionAddress) {
+        typingPeers.contains(liveContact.onionAddress) || typingPeers.contains(liveCanonicalOnion)
+    }
+    val contactAddressReady = !liveContact.requiresRendezvous()
+    val groupMessaging = remember { TorGroupMessaging.getInstance(context) }
+    val groupDao = remember { AppDatabase.getDatabase(context).groupDao() }
+    val allGroups by remember { groupDao.getGroupsOrderedByRecentActivity() }.collectAsState(initial = emptyList())
+    val groupAvatars by groupMessaging.groupAvatarsFlow.collectAsState()
     
     // Messages from database
     val messagesFromDb by messageRepository.getMessagesForContact(contact).collectAsState(initial = emptyList())
@@ -159,6 +189,7 @@ fun OnionChatScreen(
     var activePdfTarget by remember(contact.id) { mutableStateOf<Triple<TorMessageEntity, Int, File>?>(null) }
     var activeVideoTarget by remember(contact.id) { mutableStateOf<Triple<TorMessageEntity, String, File>?>(null) }
     var showProfilePhotoViewer by remember(contact.id) { mutableStateOf(false) }
+    var forwardingMessage by remember(contact.id) { mutableStateOf<TorMessageEntity?>(null) }
 
     fun openVideoMessage(target: TorMessageEntity) {
         val file = target.attachmentPath
@@ -270,6 +301,7 @@ fun OnionChatScreen(
             try {
                 val prepared = withContext(Dispatchers.IO) { prepareOptimizedImageForTor(context, uri) }
                 if (prepared == null) {
+                    if (useViewOnce) burnOnReadArmed = true
                     Toast.makeText(context, "Could not prepare this image", Toast.LENGTH_SHORT).show()
                 } else {
                     messagingService.sendAttachment(
@@ -279,6 +311,7 @@ fun OnionChatScreen(
                         viewOnce = useViewOnce,
                         previewBytes = if (useViewOnce) null else prepared.previewBytes
                     ).onFailure { error ->
+                        if (useViewOnce) burnOnReadArmed = true
                         Toast.makeText(context, "Failed to queue photo: ${error.message}", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -304,6 +337,7 @@ fun OnionChatScreen(
             try {
                 val stagedResult = withContext(Dispatchers.IO) { PdfDocumentTools.stageUriForTor(context, uri) }
                 stagedResult.onFailure { err ->
+                    if (useViewOnce) burnOnReadArmed = true
                     Toast.makeText(context, err.message ?: "Unable to read video", Toast.LENGTH_SHORT).show()
                 }.onSuccess { staged ->
                     try {
@@ -317,6 +351,7 @@ fun OnionChatScreen(
                             viewOnce = useViewOnce,
                             previewBytes = if (useViewOnce) null else staged.coverPreviewBytes
                         ).onFailure { error ->
+                            if (useViewOnce) burnOnReadArmed = true
                             Toast.makeText(context, "Failed to queue video: ${error.message}", Toast.LENGTH_SHORT).show()
                         }
                     } finally {
@@ -345,6 +380,7 @@ fun OnionChatScreen(
             try {
                 val stagedResult = withContext(Dispatchers.IO) { PdfDocumentTools.stageUriForTor(context, uri) }
                 stagedResult.onFailure { err ->
+                    if (useViewOnce) burnOnReadArmed = true
                     Toast.makeText(context, err.message ?: "Unable to read file", Toast.LENGTH_SHORT).show()
                 }.onSuccess { staged ->
                     if (staged.isPdf && !staged.isPasswordProtected && staged.pageCount > 0) {
@@ -362,6 +398,7 @@ fun OnionChatScreen(
                                 viewOnce = useViewOnce,
                                 previewBytes = if (useViewOnce) null else staged.coverPreviewBytes
                             ).onFailure { error ->
+                                if (useViewOnce) burnOnReadArmed = true
                                 Toast.makeText(context, "Failed to queue file: ${error.message}", Toast.LENGTH_SHORT).show()
                             }
                         } finally {
@@ -401,9 +438,16 @@ fun OnionChatScreen(
 
     // Reopen an existing Tor chat as an active session rather than leaving the
     // prior app process's socket state to decide whether the peer looks online.
-    LaunchedEffect(contact.id, serviceState) {
+    LaunchedEffect(liveContact.id, serviceState) {
         if (serviceState == TorMessagingService.ServiceState.RUNNING && contactAddressReady) {
-            messagingService.refreshPeerConnection(contact.id)
+            messagingService.refreshPeerConnection(liveContact.id)
+            messagingService.requestPeerProfileIfMissing(liveContact.id)
+        }
+    }
+
+    LaunchedEffect(liveContact.id, isPeerOnline) {
+        if (isPeerOnline && contactAddressReady) {
+            messagingService.requestPeerProfileIfMissing(liveContact.id)
         }
     }
 
@@ -430,7 +474,6 @@ fun OnionChatScreen(
         }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            messagingService.setMessageListener(null)
             messagingService.setTyping(contact.id, false)
             messagingService.setChatVisible(contact.id, false)
         }
@@ -441,14 +484,17 @@ fun OnionChatScreen(
         messagingService.markContactReadAndSendReceipts(contact)
     }
     
-    // Listen for incoming messages — mark read and transmit emerald READ_RECEIPT while visible
-    LaunchedEffect(Unit) {
-        messagingService.setMessageListener(object : TorMessagingService.MessageListener {
+    // Listen for incoming messages via additive listener — preserves concurrent listeners
+    DisposableEffect(messagingService, liveCanonicalOnion) {
+        val listener = object : TorMessagingService.MessageListener {
             override fun onMessageReceived(
                 from: OnionContactManager.OnionContact,
                 message: TorMessagingService.OnionMessage
             ) {
-                if (from.onionAddress == contact.onionAddress) {
+                val fromCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(from.onionAddress)
+                if (from.onionAddress == contact.onionAddress ||
+                    (liveCanonicalOnion.isNotBlank() && fromCanon == liveCanonicalOnion)
+                ) {
                     scope.launch {
                         messagingService.markContactReadAndSendReceipts(contact)
                     }
@@ -459,13 +505,15 @@ fun OnionChatScreen(
                 messageId: String,
                 status: OnionMessageProtocol.DeliveryState
             ) {
-                // Delivery state is already updated by TorMessagingService.handleAck()
-                // No action needed here — the DB Flow will auto-refresh the UI
             }
             
             override fun onPeerOnline(contact: OnionContactManager.OnionContact) {}
             override fun onPeerOffline(contact: OnionContactManager.OnionContact) {}
-        })
+        }
+        messagingService.addMessageListener(listener)
+        onDispose {
+            messagingService.removeMessageListener(listener)
+        }
     }
     
     // Auto-scroll when new messages arrive
@@ -477,9 +525,9 @@ fun OnionChatScreen(
     
     val glassColor = OnionUi.CanvasRaised
 
-    // Disappearing messages state
-    val privacyManager = com.seamless.android.ui.privacy.PrivacyPreferenceManager
-    var disappearingTtl by remember { mutableStateOf(privacyManager.disappearingTtlMs.value) }
+    // Per-contact disappearing messages state (backed by TorMessagingService + STDP sync)
+    val contactDisappearingTtls by messagingService.contactDisappearingTtlsFlow.collectAsState()
+    val disappearingTtl = contactDisappearingTtls[liveContact.id] ?: 0L
     val ttlOptions = listOf(
         0L to "Off",
         5 * 60_000L to "5m",
@@ -489,19 +537,9 @@ fun OnionChatScreen(
     )
     val timerShortLabel = ttlOptions.firstOrNull { it.first == disappearingTtl }?.second
 
-    // Periodically cleanup expired disappearing messages
-    LaunchedEffect(disappearingTtl) {
-        if (disappearingTtl > 0) {
-            while (true) {
-                val cutoff = System.currentTimeMillis() - disappearingTtl
-                messageRepository.cleanupOldMessages(cutoff)
-                kotlinx.coroutines.delay(30_000L) // Check every 30 seconds
-            }
-        }
-    }
-
     androidx.activity.compose.BackHandler {
         when {
+            forwardingMessage != null -> forwardingMessage = null
             activeVideoTarget != null -> activeVideoTarget = null
             activePdfTarget != null -> activePdfTarget = null
             pendingPdfStudioDoc != null -> {
@@ -682,6 +720,17 @@ fun OnionChatScreen(
                             )
                         }
 
+                        IconButton(onClick = {
+                            showSearchBar = !showSearchBar
+                            if (!showSearchBar) searchQuery = ""
+                        }) {
+                            Icon(
+                                Icons.Default.Search,
+                                contentDescription = "Search messages",
+                                tint = if (showSearchBar) OnionUi.AccentBlue else OnionUi.TextPrimary
+                            )
+                        }
+
                         IconButton(onClick = { showTrustMenu = true }) {
                             Icon(
                                 Icons.Default.MoreVert,
@@ -750,6 +799,7 @@ fun OnionChatScreen(
                                 durationMs = durationMs,
                                 viewOnce = useViewOnce
                             ).onFailure { error ->
+                                if (useViewOnce) burnOnReadArmed = true
                                 Toast.makeText(context, "Voice note failed: ${error.message}", Toast.LENGTH_SHORT).show()
                             }
                         } finally {
@@ -796,9 +846,11 @@ fun OnionChatScreen(
                                     replyToId = replyId,
                                     burnOnRead = useBurn
                                 ).onFailure { error ->
+                                    if (useBurn) burnOnReadArmed = true
                                     Toast.makeText(context, "Failed to send: ${error.message}", Toast.LENGTH_SHORT).show()
                                 }
                             } catch (e: Exception) {
+                                if (useBurn) burnOnReadArmed = true
                                 Toast.makeText(context, "Failed to send: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
                         }
@@ -948,7 +1000,7 @@ fun OnionChatScreen(
                                 }
                                 TorMessageBubble(
                                     message = message,
-                                    contactNickname = contact.nickname,
+                                    contactNickname = liveContact.nickname,
                                     isFirstInCluster = isFirstInCluster,
                                     isLastInCluster = isLastInCluster,
                                     isEdited = message.id in directEditedIds,
@@ -958,6 +1010,7 @@ fun OnionChatScreen(
                                     reactions = directReactionsMap[message.id].orEmpty(),
                                     transferProgress = attachmentProgressMap[message.id],
                                     onLongPress = { actionTargetMessage = message },
+                                    onSwipeToReply = { replyingTo = message },
                                     onQuotedMessageClick = { targetId ->
                                         val idx = displayedMessages.indexOfFirst { it.id == targetId }
                                         if (idx >= 0) scope.launch { listState.animateScrollToItem(idx) }
@@ -1017,8 +1070,12 @@ fun OnionChatScreen(
                 showSearchBar = true
             },
             onSelectTtl = { ttl ->
-                disappearingTtl = ttl
-                privacyManager.setDisappearingTtl(context, ttl)
+                scope.launch {
+                    messagingService.setContactDisappearingTtl(liveContact.id, ttl)
+                        .onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Unable to update timer", Toast.LENGTH_SHORT).show()
+                        }
+                }
             },
             onVerify = {
                 contactManager.verifyContact(contact.id)
@@ -1077,8 +1134,16 @@ fun OnionChatScreen(
         val isBurned = target.id in directBurnedIds || cleanBody == TorRichChatCodec.BURNED_CAPSULE_TEXT
         val isViewOnce = TorRichChatCodec.isUnburnedSecretText(target.text) ||
             (TorRichChatCodec.parseAttachmentDescriptor(target.text)?.viewOnce == true)
+        val targetDescriptor = TorRichChatCodec.parseAttachmentDescriptor(target.text)
+        val cleanCopyText = TorRichChatCodec.friendlyPreviewText(target.text, target.attachmentMimeType).trim()
         val canEdit = target.isFromMe && target.attachmentPath == null && !isDeleted && !isBurned && !isViewOnce
-        val canCopy = !isDeleted && !isBurned && !isViewOnce
+        val canCopy = !isDeleted && !isBurned && !isViewOnce &&
+            targetDescriptor == null &&
+            target.attachmentPath == null &&
+            cleanCopyText.isNotEmpty()
+        val canForward = !isDeleted && !isBurned && !isViewOnce &&
+            !TorAttachmentTransfer.isTemporaryAttachmentPath(target.attachmentPath) &&
+            (target.attachmentPath == null || File(target.attachmentPath).exists())
         DirectMessageActionSheet(
             onDismiss = { actionTargetMessage = null },
             onReact = if (!isDeleted) { emoji ->
@@ -1094,10 +1159,15 @@ fun OnionChatScreen(
             onCopy = if (canCopy) {
                 {
                     actionTargetMessage = null
-                    val copyText = TorRichChatCodec.friendlyPreviewText(target.text, target.attachmentMimeType)
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Message", copyText))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Message", cleanCopyText))
                     Toast.makeText(context, "Message copied", Toast.LENGTH_SHORT).show()
+                }
+            } else null,
+            onForward = if (canForward) {
+                {
+                    actionTargetMessage = null
+                    forwardingMessage = target
                 }
             } else null,
             onEdit = if (canEdit) {
@@ -1123,6 +1193,61 @@ fun OnionChatScreen(
                     deleteConfirmMessage = target
                 }
             } else null
+        )
+    }
+
+    forwardingMessage?.let { target ->
+        ForwardTargetSheet(
+            contacts = allContacts,
+            groups = allGroups,
+            groupAvatars = groupAvatars,
+            onDismiss = { forwardingMessage = null },
+            onForward = { targetContactIds, targetGroupIds ->
+                forwardingMessage = null
+                val totalTargets = targetContactIds.size + targetGroupIds.size
+                scope.launch {
+                    val file = target.attachmentPath?.let(::File)?.takeIf { it.exists() }
+                    val descriptor = TorRichChatCodec.parseAttachmentDescriptor(target.text)
+                    val bodyText = TorRichChatCodec.parseReply(target.text).body
+                    var sentCount = 0
+                    targetContactIds.forEach { destId ->
+                        val res = if (file != null) {
+                            messagingService.sendAttachmentFromFile(
+                                contactId = destId,
+                                sourceFile = file,
+                                mimeType = target.attachmentMimeType ?: "application/octet-stream",
+                                fileName = descriptor?.fileName ?: file.name,
+                                durationMs = descriptor?.durationMs ?: 0,
+                                pageCount = descriptor?.pageCount ?: 0,
+                                keepSourceFile = true
+                            )
+                        } else {
+                            messagingService.sendMessage(contactId = destId, text = bodyText)
+                        }
+                        if (res.isSuccess) sentCount++
+                    }
+                    targetGroupIds.forEach { grpId ->
+                        val res = if (file != null) {
+                            groupMessaging.sendGroupAttachmentFromFile(
+                                groupId = grpId,
+                                sourceFile = file,
+                                mimeType = target.attachmentMimeType ?: "application/octet-stream",
+                                fileName = descriptor?.fileName ?: file.name,
+                                durationMs = descriptor?.durationMs ?: 0,
+                                pageCount = descriptor?.pageCount ?: 0
+                            )
+                        } else {
+                            groupMessaging.sendGroupMessage(groupId = grpId, text = bodyText)
+                        }
+                        if (res.isSuccess) sentCount++
+                    }
+                    Toast.makeText(
+                        context,
+                        if (sentCount > 0) "Forwarded to $sentCount/$totalTargets chat(s)" else "Forward failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         )
     }
 
@@ -1417,7 +1542,8 @@ private fun TorMessageBubble(
     onOpenBurnCapsule: () -> Unit,
     onOpenVideo: () -> Unit = {},
     onOpenPdf: () -> Unit = {},
-    onOpenReplyPdfPage: (replyToId: String, pageOneBased: Int) -> Unit = { _, _ -> }
+    onOpenReplyPdfPage: (replyToId: String, pageOneBased: Int) -> Unit = { _, _ -> },
+    onSwipeToReply: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1463,6 +1589,12 @@ private fun TorMessageBubble(
     LaunchedEffect(message.id) { appeared = true }
     val bubbleAlpha by animateFloatAsState(if (appeared) 1f else 0f, tween(160), label = "bubble_alpha")
     val bubbleOffset by animateFloatAsState(if (appeared) 0f else 12f, tween(200), label = "bubble_offset")
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val swipeThresholdPx = remember(density) { with(density) { 52.dp.toPx() } }
+    val swipeMaxPx = remember(density) { with(density) { 74.dp.toPx() } }
+    var swipeDragPx by remember(message.id) { mutableFloatStateOf(0f) }
+    var swipeTriggeredHaptic by remember(message.id) { mutableStateOf(false) }
 
     val isPhotoOrAttachmentPending = message.attachmentPath != null && message.isFromMe &&
         deliveryState !in setOf(
@@ -1529,7 +1661,39 @@ private fun TorMessageBubble(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 1.dp),
+            .padding(vertical = 1.dp)
+            .then(
+                if (!isDeleted && !isBurned) {
+                    Modifier.pointerInput(message.id) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                if (abs(swipeDragPx) >= swipeThresholdPx) {
+                                    onSwipeToReply()
+                                }
+                                swipeDragPx = 0f
+                                swipeTriggeredHaptic = false
+                            },
+                            onDragCancel = {
+                                swipeDragPx = 0f
+                                swipeTriggeredHaptic = false
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                val next = if (message.isFromMe) {
+                                    (swipeDragPx + dragAmount).coerceIn(-swipeMaxPx, 0f)
+                                } else {
+                                    (swipeDragPx + dragAmount).coerceIn(0f, swipeMaxPx)
+                                }
+                                swipeDragPx = next
+                                if (!swipeTriggeredHaptic && abs(next) >= swipeThresholdPx) {
+                                    swipeTriggeredHaptic = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            }
+                        )
+                    }
+                } else Modifier
+            )
+            .offset { IntOffset(swipeDragPx.roundToInt(), 0) },
         horizontalAlignment = if (message.isFromMe) Alignment.End else Alignment.Start
     ) {
         Box(
@@ -1649,7 +1813,8 @@ private fun TorMessageBubble(
                             OnionVoiceNoteCard(
                                 filePath = attachment?.absolutePath,
                                 durationMsHint = descriptor.durationMs,
-                                outgoing = message.isFromMe
+                                outgoing = message.isFromMe,
+                                transferProgress = transferProgress?.fraction
                             )
                         }
                         descriptor?.kind == "video" -> {
@@ -2025,7 +2190,80 @@ private fun ContactSecuritySheet(
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp
                 )
-                Spacer(Modifier.height(12.dp))
+                val normalizedDigits = remember(safetyNumber) { safetyNumber.filter { it.isDigit() } }
+                val qrBitmap = remember(normalizedDigits) {
+                    if (normalizedDigits.length < 16) null
+                    else runCatching {
+                        val size = 240
+                        val matrix = QRCodeWriter().encode(
+                            "seamless-verify:$normalizedDigits",
+                            BarcodeFormat.QR_CODE,
+                            size,
+                            size
+                        )
+                        Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).apply {
+                            for (x in 0 until size) {
+                                for (y in 0 until size) {
+                                    setPixel(
+                                        x,
+                                        y,
+                                        if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                                    )
+                                }
+                            }
+                        }.asImageBitmap()
+                    }.getOrNull()
+                }
+                var showVerifyScanner by remember { mutableStateOf(false) }
+                if (qrBitmap != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(132.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(8.dp)
+                        ) {
+                            Image(
+                                bitmap = qrBitmap,
+                                contentDescription = "Safety number QR code",
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { showVerifyScanner = true },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                ) {
+                    Icon(Icons.Default.QrCode, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Scan Peer QR to Verify", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+                if (showVerifyScanner) {
+                    QrScannerScreen(
+                        title = "Verify Safety Number",
+                        hint = "Scan ${contact.nickname}'s Safety Number QR code",
+                        onScanResult = { scanned ->
+                            showVerifyScanner = false
+                            val clean = scanned.removePrefix("seamless-verify:").filter { it.isDigit() }
+                            if (clean.isNotEmpty() && clean == normalizedDigits) {
+                                onVerify()
+                                Toast.makeText(context, "Safety number verified!", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Safety numbers do not match!", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        onCancel = { showVerifyScanner = false }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = if (trustState == TorContactTrustState.VERIFIED) onUnverify else onVerify,
                     shape = RoundedCornerShape(999.dp),
@@ -2081,46 +2319,15 @@ private fun PhotoPreviewDialog(
     onDismiss: () -> Unit,
     onSave: () -> Unit
 ) {
-    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
-        initialValue = null,
-        key1 = file.absolutePath
-    ) {
-        value = withContext(Dispatchers.IO) { decodeScaledFileBitmap(file.absolutePath, maxDimensionPx = 2048) }
-    }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = Color(0xFF15191F),
-            shape = RoundedCornerShape(12.dp),
-            tonalElevation = 8.dp,
-            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.88f)
-        ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap!!,
-                        contentDescription = "Photo preview",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(12.dp)
-                    )
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp)
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = "Close preview", tint = Color.White)
-                }
-                IconButton(
-                    onClick = onSave,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
-                ) {
-                    Icon(Icons.Default.Download, contentDescription = "Save photo", tint = Color.White)
-                }
-            }
-        }
-    }
+    ZoomableChatPhotoDialog(
+        photoFile = file,
+        title = "Encrypted Photo",
+        onSave = onSave,
+        onDismiss = onDismiss
+    )
 }
 
-private suspend fun savePhotoToGallery(
+internal suspend fun savePhotoToGallery(
     context: android.content.Context,
     source: File,
     mimeType: String

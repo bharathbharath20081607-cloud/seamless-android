@@ -17,26 +17,46 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.BluetoothAudio
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,6 +76,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.rememberAsyncImagePainter
+import com.seamless.android.call.AudioRoute
+import com.seamless.android.data.PrivateGroupEntity
+import com.seamless.android.net.OnionContactManager
+import com.seamless.android.net.TorContactTrustState
 import com.seamless.android.ui.theme.PerceptualColorScience
 import com.seamless.android.ui.theme.ThemePreferenceManager
 import java.io.File
@@ -672,6 +696,436 @@ internal fun FullscreenProfilePhotoViewer(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AudioRoutePickerSheet(
+    availableRoutes: Set<AudioRoute>,
+    currentRoute: AudioRoute,
+    bluetoothDeviceName: String?,
+    onSelectRoute: (AudioRoute) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val orderedRoutes = listOf(
+        AudioRoute.BLUETOOTH,
+        AudioRoute.WIRED_HEADSET,
+        AudioRoute.SPEAKER,
+        AudioRoute.EARPIECE
+    ).filter { it in availableRoutes || it == currentRoute }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = OnionUi.CanvasRaised,
+        contentColor = OnionUi.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .navigationBarsPadding()
+        ) {
+            Text(
+                text = "Audio Output",
+                color = OnionUi.TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Select where call voice is routed",
+                color = OnionUi.TextSecondary,
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(14.dp))
+
+            orderedRoutes.forEach { route ->
+                val selected = route == currentRoute
+                val (label, icon) = when (route) {
+                    AudioRoute.BLUETOOTH -> (bluetoothDeviceName?.takeIf { it.isNotBlank() } ?: "Bluetooth Audio") to Icons.Default.BluetoothAudio
+                    AudioRoute.WIRED_HEADSET -> "Wired Headset" to Icons.Default.Headset
+                    AudioRoute.SPEAKER -> "Speakerphone" to Icons.Default.VolumeUp
+                    AudioRoute.EARPIECE -> "Phone Earpiece" to Icons.Default.PhoneInTalk
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) OnionUi.AccentBlue.copy(alpha = 0.14f) else OnionUi.Surface)
+                        .border(
+                            1.dp,
+                            if (selected) OnionUi.AccentBlue.copy(alpha = 0.45f) else OnionUi.Hairline,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .clickable {
+                            onSelectRoute(route)
+                            onDismiss()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = if (selected) OnionUi.AccentBlue else OnionUi.TextPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = label,
+                        color = if (selected) OnionUi.AccentBlue else OnionUi.TextPrimary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 15.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Selected",
+                            tint = OnionUi.AccentBlue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ForwardTargetSheet(
+    contacts: List<OnionContactManager.OnionContact>,
+    groups: List<PrivateGroupEntity>,
+    groupAvatars: Map<String, String> = emptyMap(),
+    onForward: (selectedContactIds: Set<String>, selectedGroupIds: Set<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var selectedContactIds by remember { mutableStateOf(emptySet<String>()) }
+    var selectedGroupIds by remember { mutableStateOf(emptySet<String>()) }
+
+    val needle = query.trim().lowercase()
+    val filteredContacts = remember(contacts, needle) {
+        contacts.filter { contact ->
+            val trust = contact.effectiveTrustState()
+            !contact.requiresRendezvous() &&
+                trust != TorContactTrustState.BLOCKED &&
+                trust != TorContactTrustState.KEY_CHANGED &&
+                (needle.isBlank() ||
+                    contact.nickname.lowercase().contains(needle) ||
+                    contact.onionAddress.lowercase().contains(needle))
+        }
+    }
+    val filteredGroups = remember(groups, needle) {
+        groups.filter { grp ->
+            needle.isBlank() || grp.name.lowercase().contains(needle)
+        }
+    }
+    val totalSelected = selectedContactIds.size + selectedGroupIds.size
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = OnionUi.CanvasRaised,
+        contentColor = OnionUi.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .navigationBarsPadding()
+        ) {
+            Text(
+                text = "Forward Encrypted Message",
+                color = OnionUi.TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search contacts or groups") },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(300.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (filteredContacts.isNotEmpty()) {
+                    item(key = "hdr_contacts") {
+                        Text(
+                            text = "CONTACTS",
+                            color = OnionUi.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                    items(filteredContacts, key = { "fwd_c_${it.id}" }) { contact ->
+                        val checked = contact.id in selectedContactIds
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (checked) OnionUi.AccentBlue.copy(alpha = 0.12f) else OnionUi.Surface)
+                                .clickable {
+                                    selectedContactIds = if (checked) {
+                                        selectedContactIds - contact.id
+                                    } else {
+                                        selectedContactIds + contact.id
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OnionAvatar(
+                                label = contact.nickname,
+                                online = false,
+                                avatarId = contact.avatarId,
+                                size = 38.dp,
+                                avatarPath = contact.avatarPath
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = contact.nickname,
+                                    color = OnionUi.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = contact.onionAddress.take(18) + "…",
+                                    color = OnionUi.TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    selectedContactIds = if (isChecked) {
+                                        selectedContactIds + contact.id
+                                    } else {
+                                        selectedContactIds - contact.id
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+                if (filteredGroups.isNotEmpty()) {
+                    item(key = "hdr_groups") {
+                        Text(
+                            text = "PRIVATE GROUPS",
+                            color = OnionUi.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+                    items(filteredGroups, key = { "fwd_g_${it.groupId}" }) { group ->
+                        val checked = group.groupId in selectedGroupIds
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (checked) OnionUi.AccentBlue.copy(alpha = 0.12f) else OnionUi.Surface)
+                                .clickable {
+                                    selectedGroupIds = if (checked) {
+                                        selectedGroupIds - group.groupId
+                                    } else {
+                                        selectedGroupIds + group.groupId
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GroupAvatar(
+                                name = group.name,
+                                size = 38.dp,
+                                avatarPath = groupAvatars[group.groupId]
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = group.name,
+                                color = OnionUi.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    selectedGroupIds = if (isChecked) {
+                                        selectedGroupIds + group.groupId
+                                    } else {
+                                        selectedGroupIds - group.groupId
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (totalSelected > 0) {
+                            onForward(selectedContactIds, selectedGroupIds)
+                        }
+                    },
+                    enabled = totalSelected > 0,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OnionUi.PrimaryStart,
+                        contentColor = OnionUi.OnPrimary
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (totalSelected > 0) "Forward ($totalSelected)" else "Select target")
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+internal fun ZoomableChatPhotoDialog(
+    photoFile: File,
+    title: String = "Encrypted Photo",
+    onSave: (() -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            val containerWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val containerHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            var scale by remember(photoFile.absolutePath) { mutableFloatStateOf(1f) }
+            var offsetX by remember(photoFile.absolutePath) { mutableFloatStateOf(0f) }
+            var offsetY by remember(photoFile.absolutePath) { mutableFloatStateOf(0f) }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(photoFile.absolutePath) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (scale > 1.25f) {
+                                    scale = 1f
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                } else {
+                                    scale = 2.4f
+                                }
+                            },
+                            onTap = {
+                                if (scale <= 1.05f) onDismiss()
+                            }
+                        )
+                    }
+                    .pointerInput(photoFile.absolutePath, containerWidthPx, containerHeightPx) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                            val maxOffsetX = (containerWidthPx * (nextScale - 1f)) * 0.5f
+                            val maxOffsetY = (containerHeightPx * (nextScale - 1f)) * 0.5f
+                            scale = nextScale
+                            if (nextScale <= 1.02f) {
+                                offsetX = 0f
+                                offsetY = 0f
+                            } else {
+                                offsetX = (offsetX + pan.x).coerceIn(-maxOffsetX, maxOffsetX)
+                                offsetY = (offsetY + pan.y).coerceIn(-maxOffsetY, maxOffsetY)
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = rememberAsyncImagePainter(model = photoFile),
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offsetX
+                            translationY = offsetY
+                        }
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
+                        )
+                    )
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Pinch or double-tap to zoom",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 12.sp
+                    )
+                }
+                if (onSave != null) {
+                    IconButton(onClick = onSave) {
+                        Icon(Icons.Default.Download, contentDescription = "Save", tint = Color.White)
+                    }
                 }
             }
         }

@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
@@ -53,6 +56,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -1039,17 +1043,100 @@ internal fun SonicWarpRecorderBar(
     }
 }
 
+private object VoiceNotePlaybackCoordinator {
+    private var activePlayer: MediaPlayer? = null
+    private var onPausedUi: (() -> Unit)? = null
+    private var focusRequest: AudioFocusRequest? = null
+
+    fun activate(context: Context, mp: MediaPlayer, onForcePauseUi: () -> Unit) {
+        val prev = activePlayer
+        val prevUi = onPausedUi
+        if (prev != null && prev !== mp) {
+            runCatching {
+                if (prev.isPlaying) prev.pause()
+            }
+            prevUi?.invoke()
+        }
+        activePlayer = mp
+        onPausedUi = onForcePauseUi
+        requestFocus(context)
+    }
+
+    fun abandonIfOwner(context: Context, mp: MediaPlayer?) {
+        if (mp != null && activePlayer === mp) {
+            abandonFocus(context)
+        }
+    }
+
+    fun release(context: Context, mp: MediaPlayer?) {
+        if (mp != null && activePlayer === mp) {
+            activePlayer = null
+            onPausedUi = null
+            abandonFocus(context)
+        }
+    }
+
+    private fun requestFocus(context: Context) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    ) {
+                        runCatching {
+                            if (activePlayer?.isPlaying == true) activePlayer?.pause()
+                        }
+                        onPausedUi?.invoke()
+                    }
+                }
+                .build()
+            focusRequest = req
+            runCatching { am.requestAudioFocus(req) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+            }
+        }
+    }
+
+    private fun abandonFocus(context: Context) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { req -> runCatching { am.abandonAudioFocusRequest(req) } }
+            focusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(null) }
+        }
+    }
+}
+
 @Composable
 internal fun OnionVoiceNoteCard(
     filePath: String?,
     durationMsHint: Int,
     outgoing: Boolean,
-    accentColor: Color = OnionUi.AccentBlue
+    accentColor: Color = OnionUi.AccentBlue,
+    transferProgress: Float? = null
 ) {
+    val context = LocalContext.current
     val fileExists = remember(filePath) { filePath?.let(::File)?.exists() == true }
     var isPlaying by remember(filePath) { mutableStateOf(false) }
     var totalDurationMs by remember(filePath) { mutableIntStateOf(durationMsHint.coerceAtLeast(0)) }
     var positionMs by remember(filePath) { mutableIntStateOf(0) }
+    var pendingSeekFraction by remember(filePath) { mutableFloatStateOf(-1f) }
     var speed by remember(filePath) { mutableFloatStateOf(1.0f) }
     var playerRef by remember(filePath) { mutableStateOf<MediaPlayer?>(null) }
 
@@ -1061,8 +1148,10 @@ internal fun OnionVoiceNoteCard(
 
     DisposableEffect(filePath) {
         onDispose {
+            val mp = playerRef
+            VoiceNotePlaybackCoordinator.release(context, mp)
             runCatching {
-                playerRef?.apply {
+                mp?.apply {
                     if (isPlaying) stop()
                     reset()
                     release()
@@ -1096,11 +1185,19 @@ internal fun OnionVoiceNoteCard(
                     setDataSource(path)
                     prepare()
                     if (duration > 0) totalDurationMs = duration
-                    setOnCompletionListener {
+                    if (pendingSeekFraction >= 0f && duration > 0) {
+                        val target = (pendingSeekFraction.coerceIn(0f, 1f) * duration).toInt()
+                        runCatching { seekTo(target) }
+                        positionMs = target
+                        pendingSeekFraction = -1f
+                    }
+                    setOnCompletionListener { completed ->
                         isPlaying = false
                         positionMs = 0
                         runCatching { seekTo(0) }
+                        VoiceNotePlaybackCoordinator.abandonIfOwner(context, completed)
                     }
+                    VoiceNotePlaybackCoordinator.activate(context, this) { isPlaying = false }
                     start()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && speed != 1.0f) {
                         runCatching { playbackParams = playbackParams.setSpeed(speed) }
@@ -1112,8 +1209,10 @@ internal fun OnionVoiceNoteCard(
         } else if (isPlaying) {
             runCatching { existing.pause() }
             isPlaying = false
+            VoiceNotePlaybackCoordinator.abandonIfOwner(context, existing)
         } else {
             runCatching {
+                VoiceNotePlaybackCoordinator.activate(context, existing) { isPlaying = false }
                 existing.start()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && speed != 1.0f) {
                     applySpeedIfPlaying(existing, speed)
@@ -1168,7 +1267,7 @@ internal fun OnionVoiceNoteCard(
                             .fillMaxWidth()
                             .height(24.dp),
                         path = filePath,
-                        sendProgress = null,
+                        sendProgress = transferProgress,
                         playbackProgress = progress,
                         onSeek = { frac ->
                             val mp = playerRef
@@ -1176,6 +1275,11 @@ internal fun OnionVoiceNoteCard(
                                 val target = (frac * totalDurationMs).toInt()
                                 runCatching { mp.seekTo(target) }
                                 positionMs = target
+                            } else {
+                                pendingSeekFraction = frac.coerceIn(0f, 1f)
+                                if (totalDurationMs > 0) {
+                                    positionMs = (pendingSeekFraction * totalDurationMs).toInt()
+                                }
                             }
                         }
                     )
@@ -1423,6 +1527,8 @@ internal fun OnionDocumentCard(
     }
 }
 
+private val videoThumbnailCache = android.util.LruCache<String, ImageBitmap>(12)
+
 @Composable
 internal fun OnionVideoCard(
     filePath: String?,
@@ -1442,13 +1548,17 @@ internal fun OnionVideoCard(
     val isPosterPreviewFile = remember(filePath) { sourceFile?.name?.startsWith("preview_") == true }
     val fg = if (outgoing) OnionUi.OutgoingText else OnionUi.TextPrimary
     val sub = if (outgoing) OnionUi.OutgoingSubtle else OnionUi.TextSecondary
+    val cacheKey = remember(sourceFile?.absolutePath, sourceFile?.length()) {
+        sourceFile?.let { "${it.absolutePath}:${it.length()}" }
+    }
 
     val posterBitmap by produceState<ImageBitmap?>(
-        initialValue = null,
-        key1 = sourceFile?.absolutePath,
+        initialValue = remember(cacheKey) { cacheKey?.let { videoThumbnailCache.get(it) } },
+        key1 = cacheKey,
         key2 = isTempStreaming
     ) {
-        value = withContext(Dispatchers.IO) {
+        if (value != null) return@produceState
+        val decoded = withContext(Dispatchers.IO) {
             val file = sourceFile ?: return@withContext null
             if (isPosterPreviewFile) {
                 runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() }.getOrNull()
@@ -1466,6 +1576,10 @@ internal fun OnionVideoCard(
                 }
             } else null
         }
+        if (decoded != null && cacheKey != null) {
+            videoThumbnailCache.put(cacheKey, decoded)
+        }
+        value = decoded
     }
 
     val effectiveBytes = if (totalBytes > 0) totalBytes else (sourceFile?.takeIf { !isTempStreaming }?.length()?.toInt() ?: 0)
@@ -1654,6 +1768,14 @@ internal fun FullscreenEncryptedVideoDialog(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { videoViewRef?.stopPlayback() }
+            mediaPlayerRef = null
+            videoViewRef = null
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
@@ -1662,6 +1784,16 @@ internal fun FullscreenEncryptedVideoDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                .clickable {
+                    val vv = videoViewRef ?: return@clickable
+                    if (vv.isPlaying) {
+                        vv.pause()
+                        isPlaying = false
+                    } else {
+                        vv.start()
+                        isPlaying = true
+                    }
+                }
         ) {
             AndroidView(
                 factory = { ctx ->
@@ -1680,17 +1812,9 @@ internal fun FullscreenEncryptedVideoDialog(
                     }
                 },
                 modifier = Modifier
-                    .fillMaxSize()
-                    .clickable {
-                        val vv = videoViewRef ?: return@clickable
-                        if (vv.isPlaying) {
-                            vv.pause()
-                            isPlaying = false
-                        } else {
-                            vv.start()
-                            isPlaying = true
-                        }
-                    }
+                    .fillMaxWidth()
+                    .wrapContentHeight()
+                    .align(Alignment.Center)
             )
 
             Row(
@@ -2029,11 +2153,29 @@ internal fun AegisBurnViewerDialog(
     val isImage = attachmentMimeType?.startsWith("image/") == true
     val isPdf = attachmentMimeType.equals("application/pdf", ignoreCase = true) ||
         attachmentFile?.name?.lowercase(Locale.US)?.endsWith(".pdf") == true
-    val effectiveTtlMs = remember(isVoice, isVideo, isPdf, ttlSeconds) {
-        when {
+    val mediaDurationMs = remember(attachmentFile?.absolutePath, attachmentMimeType) {
+        if ((isVoice || isVideo) && attachmentFile?.exists() == true) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(attachmentFile.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            } catch (_: Exception) {
+                0L
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } else 0L
+    }
+    val effectiveTtlMs = remember(isVoice, isVideo, isPdf, ttlSeconds, mediaDurationMs) {
+        val base = when {
             isPdf || isVideo -> 45_000L
             isVoice -> 30_000L
             else -> ttlSeconds.coerceIn(5, 60) * 1000L
+        }
+        if ((isVoice || isVideo) && mediaDurationMs > 0L) {
+            maxOf(base, (mediaDurationMs + 5_000L).coerceAtMost(180_000L))
+        } else {
+            base
         }
     }
     var remainingMs by remember { mutableIntStateOf(effectiveTtlMs.toInt()) }
@@ -2243,6 +2385,7 @@ internal fun DirectMessageActionSheet(
     onReact: ((String) -> Unit)?,
     onReply: () -> Unit,
     onCopy: (() -> Unit)?,
+    onForward: (() -> Unit)? = null,
     onEdit: (() -> Unit)?,
     onRetry: (() -> Unit)? = null,
     onDelete: (() -> Unit)?
@@ -2289,6 +2432,9 @@ internal fun DirectMessageActionSheet(
                 DirectActionPill("Reply", Icons.AutoMirrored.Filled.Reply, Modifier.weight(1f), onClick = onReply)
                 if (onCopy != null) {
                     DirectActionPill("Copy", Icons.Default.ContentCopy, Modifier.weight(1f), onClick = onCopy)
+                }
+                if (onForward != null) {
+                    DirectActionPill("Forward", Icons.Default.Share, Modifier.weight(1f), onClick = onForward)
                 }
             }
             if (onEdit != null || onRetry != null || onDelete != null) {

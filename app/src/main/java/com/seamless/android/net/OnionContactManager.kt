@@ -348,12 +348,19 @@ class OnionContactManager private constructor(private val context: Context) {
             return fileCandidate.absolutePath
         }
         if (raw.startsWith("content://", ignoreCase = true)) {
-            val cached = File(contactAvatarDir, "me_cached.webp")
-            val (_, bytes) = prepareMyCompactAvatarForSync()
-            if (bytes != null && bytes.isNotEmpty() && !cached.exists()) {
-                runCatching { cached.writeBytes(bytes) }
+            val (hash16, bytes) = prepareMyCompactAvatarForSync()
+            if (hash16 != "none" && bytes != null && bytes.isNotEmpty()) {
+                val cached = File(contactAvatarDir, "me_cached_${hash16.take(12)}.webp")
+                if (!cached.exists()) {
+                    runCatching { cached.writeBytes(bytes) }
+                }
+                runCatching {
+                    contactAvatarDir.listFiles()
+                        ?.filter { it.name.startsWith("me_cached_") && it.name != cached.name }
+                        ?.forEach { it.delete() }
+                }
+                if (cached.exists() && cached.isFile) return cached.absolutePath
             }
-            if (cached.exists() && cached.isFile) return cached.absolutePath
             return raw
         }
         return null
@@ -389,16 +396,16 @@ class OnionContactManager private constructor(private val context: Context) {
             }
             val out = ByteArrayOutputStream()
             var compressed: ByteArray? = null
-            for (targetPx in intArrayOf(176, 128)) {
+            for (targetPx in intArrayOf(160, 128, 96, 72)) {
                 val scaled = if (square.width != targetPx || square.height != targetPx) {
                     Bitmap.createScaledBitmap(square, targetPx, targetPx, true)
                 } else {
                     square
                 }
-                for (q in intArrayOf(72, 58, 44, 32, 22)) {
+                for (q in intArrayOf(68, 52, 38, 26, 16, 8)) {
                     out.reset()
                     scaled.compress(format, q, out)
-                    if (out.size() in 1..2_550) {
+                    if (out.size() in 1..2_500) {
                         compressed = out.toByteArray()
                         break
                     }
@@ -409,8 +416,10 @@ class OnionContactManager private constructor(private val context: Context) {
             square.recycle()
 
             val bytes = compressed ?: return@runCatching ("none" to null)
-            val hash16 = MessageDigest.getInstance("SHA-256")
-                .digest(bytes)
+            val hash16 = MessageDigest.getInstance("SHA-256").apply {
+                update(cacheKey.toByteArray(Charsets.UTF_8))
+                update(bytes)
+            }.digest()
                 .joinToString("") { "%02x".format(it) }
                 .take(16)
             hash16 to bytes
@@ -427,7 +436,7 @@ class OnionContactManager private constructor(private val context: Context) {
         val profile = ProfileManager.getInstance(context).currentUserProfile.value
         val uriStr = profile?.avatarUri?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val dest = File(contactAvatarDir, "me_hd_${cleanToken}.webp")
-        if (dest.exists() && dest.length() in 1L..48_000L) {
+        if (dest.exists() && dest.length() in 1L..64_000L) {
             return dest
         }
         return runCatching {
@@ -455,10 +464,10 @@ class OnionContactManager private constructor(private val context: Context) {
                 } else {
                     square
                 }
-                for (q in intArrayOf(82, 70, 58, 46, 34)) {
+                for (q in intArrayOf(82, 70, 58, 46, 34, 24)) {
                     out.reset()
                     scaled.compress(format, q, out)
-                    if (out.size() in 1..48_000) {
+                    if (out.size() in 1..64_000) {
                         compressed = out.toByteArray()
                         break
                     }
@@ -804,7 +813,10 @@ class OnionContactManager private constructor(private val context: Context) {
     }
 
     fun getAllContacts(): List<OnionContact> {
-        return contacts.values.sortedByDescending { it.lastSeenOnline.takeIf { seen -> seen > 0L } ?: it.addedAt }
+        return contacts.values.sortedWith(
+            compareByDescending<OnionContact> { it.isFavorite }
+                .thenByDescending { it.lastSeenOnline.takeIf { seen -> seen > 0L } ?: it.addedAt }
+        )
     }
 
     fun getContact(contactId: String): OnionContact? = contacts[contactId]

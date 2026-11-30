@@ -4,6 +4,11 @@ package com.seamless.android.data
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
+data class ContactUnreadCount(
+    val contactId: String,
+    val unreadCount: Int
+)
+
 /**
  * DAO for Tor P2P messages
  * 
@@ -50,15 +55,23 @@ interface TorMessageDao {
      * Get recent conversations (last message per contact)
      */
     @Query("""
-        SELECT * FROM tor_messages 
+        SELECT * FROM tor_messages
         WHERE id IN (
-            SELECT id FROM tor_messages 
-            GROUP BY contactOnionAddress 
-            HAVING timestamp = MAX(timestamp) OR id = (SELECT m2.id FROM tor_messages m2 WHERE m2.contactOnionAddress = tor_messages.contactOnionAddress ORDER BY m2.timestamp DESC LIMIT 1)
+            SELECT (
+                SELECT m2.id FROM tor_messages m2
+                WHERE m2.contactId = m1.contactId
+                ORDER BY m2.timestamp DESC, m2.id DESC
+                LIMIT 1
+            )
+            FROM tor_messages m1
+            GROUP BY m1.contactId
         )
         ORDER BY timestamp DESC
     """)
     fun getRecentConversations(): Flow<List<TorMessageEntity>>
+
+    @Query("SELECT contactId, COUNT(*) AS unreadCount FROM tor_messages WHERE isFromMe = 0 AND readAt IS NULL GROUP BY contactId")
+    fun getUnreadCountsByContact(): Flow<List<ContactUnreadCount>>
     
     /**
      * Get unread message count for a contact
@@ -128,6 +141,48 @@ interface TorMessageDao {
 
     @Query("UPDATE tor_messages SET text = :text, attachmentPath = NULL, attachmentMimeType = NULL WHERE id = :messageId")
     suspend fun clearAttachmentAndUpdateText(messageId: String, text: String)
+
+    @Query("UPDATE tor_messages SET contactNickname = :nickname WHERE contactId = :contactId")
+    suspend fun updateContactNickname(contactId: String, nickname: String)
+
+    @Query("""
+        SELECT attachmentPath FROM tor_messages
+        WHERE (contactId = :contactId OR contactOnionAddress IN (:addressAliases))
+          AND timestamp < :beforeTimestamp
+          AND attachmentPath IS NOT NULL
+    """)
+    suspend fun getExpiredAttachmentPathsForContact(
+        contactId: String,
+        addressAliases: List<String>,
+        beforeTimestamp: Long
+    ): List<String>
+
+    @Query("""
+        DELETE FROM tor_messages
+        WHERE (contactId = :contactId OR contactOnionAddress IN (:addressAliases))
+          AND timestamp < :beforeTimestamp
+    """)
+    suspend fun deleteExpiredMessagesForContact(
+        contactId: String,
+        addressAliases: List<String>,
+        beforeTimestamp: Long
+    ): Int
+
+    @Query("""
+        SELECT attachmentPath FROM tor_messages
+        WHERE (contactId = :contactId OR contactOnionAddress IN (:addressAliases))
+          AND attachmentPath IS NOT NULL
+    """)
+    suspend fun getAttachmentPathsForContactIdentity(
+        contactId: String,
+        addressAliases: List<String>
+    ): List<String>
+
+    @Query("DELETE FROM tor_messages WHERE contactId = :contactId OR contactOnionAddress IN (:addressAliases)")
+    suspend fun deleteMessagesForContactIdentity(
+        contactId: String,
+        addressAliases: List<String>
+    ): Int
     
     /**
      * Get a specific message

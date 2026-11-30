@@ -3,6 +3,8 @@ package com.seamless
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.test.core.app.ApplicationProvider
+import com.seamless.android.crypto.AegisTorCrypto
+import com.seamless.android.net.ChronoDagGroupSync
 import com.seamless.android.net.OnionContactManager
 import com.seamless.android.net.OnionMessageProtocol
 import com.seamless.android.net.OnionMessageQueue
@@ -602,5 +604,110 @@ class TorPdfAndLargeTransferTest {
             contactManager.removeContact(contactId)
             tempHdFile.delete()
         }
+    }
+
+    @Test
+    fun directControlCodec_roundTripsProfileRequestAndDisappearingTimer() {
+        val profReqEncoded = TorRichChatCodec.encodeDirectControl(
+            TorRichChatCodec.DirectControlEvent(
+                action = "profile_request",
+                targetMessageId = "profile"
+            )
+        )
+        val parsedReq = TorRichChatCodec.parseDirectControl(profReqEncoded)
+        assertNotNull(parsedReq)
+        assertEquals("profile_request", parsedReq!!.action)
+        assertEquals("profile", parsedReq.targetMessageId)
+
+        val timerEncoded = TorRichChatCodec.encodeDirectControl(
+            TorRichChatCodec.DirectControlEvent(
+                action = "disappearing_timer",
+                targetMessageId = "ttl",
+                text = "86400000"
+            )
+        )
+        val parsedTimer = TorRichChatCodec.parseDirectControl(timerEncoded)
+        assertNotNull(parsedTimer)
+        assertEquals("disappearing_timer", parsedTimer!!.action)
+        assertEquals("ttl", parsedTimer.targetMessageId)
+        assertEquals("86400000", parsedTimer.text)
+    }
+
+    @Test
+    fun stdpV2TimestampSeededCounter_survivesProcessRestartAgainstPeerReplayWindow() {
+        val replayWindow = AegisTorCrypto.ReplayWindow512()
+        val session1Base = 1_700_000_000_000L shl 10
+        for (i in 1L..25L) {
+            assertTrue(replayWindow.checkAndMark(session1Base + i))
+        }
+        // Replaying an already seen counter from Session 1 must fail.
+        assertFalse(replayWindow.checkAndMark(session1Base + 10L))
+
+        // After process restart 100ms later, monotonic timestamp-seeded counter must still advance cleanly.
+        val session2Base = 1_700_000_000_100L shl 10
+        assertTrue(session2Base > session1Base + 25L)
+        for (i in 1L..10L) {
+            assertTrue(replayWindow.checkAndMark(session2Base + i))
+        }
+        assertFalse(replayWindow.checkAndMark(session2Base + 5L))
+    }
+
+    @Test
+    fun chronoDagScrubEventPayload_removesDeletedPlaintextFromDagAndPreventsResurrection() {
+        val (priv, pub) = ChronoDagGroupSync.generateEd25519KeyPair()
+        val pubHex = pub.joinToString("") { "%02x".format(it) }
+        val creatorOnion = "aliceaaaaaaaaaaaa.onion"
+        val groupId = "grp-scrub-test"
+
+        val dag = ChronoDagGroupSync()
+        dag.initializeGroup(
+            groupId = groupId,
+            creatorCanonicalOnion = creatorOnion,
+            initialMembers = listOf(creatorOnion to pubHex)
+        )
+        dag.pinAuthorSigningKey(groupId, creatorOnion, pubHex)
+
+        val eventId = "evt-secret-001"
+        val ev = dag.createAndRecordLocalEvent(
+            groupId = groupId,
+            privateKeyBytes = priv,
+            eventId = eventId,
+            type = "message",
+            authorCanonicalOnion = creatorOnion,
+            timestamp = 1_700_000_001_000L,
+            payloadJson = """{"text":"TopSecretBurnPayload"}"""
+        )
+        assertNotNull(dag.getEvent(groupId, eventId))
+        assertTrue(dag.getEvent(groupId, eventId)!!.payloadJson.contains("TopSecretBurnPayload"))
+
+        dag.scrubEventPayload(groupId, eventId)
+        assertNull(dag.getEvent(groupId, eventId))
+        // Re-ingesting the same scrubbed event must be rejected/ignored so it cannot resurrect.
+        assertFalse(dag.acceptRemoteEvent(ev))
+        assertNull(dag.getEvent(groupId, eventId))
+    }
+
+    @Test
+    fun compactAvatarSyncPayload_fits2500BytePortraitAndPreservesMetadata() {
+        val avatarBytes = ByteArray(2_500) { idx -> ((idx * 37) and 0xFF).toByte() }
+        val hash16 = MessageDigest.getInstance("SHA-256")
+            .digest(avatarBytes)
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        val encoded = TorRichChatCodec.encodeProfileSync(
+            TorRichChatCodec.ProfileSyncPayload(
+                nickname = "Alice Tor",
+                avatarStyle = "emerald",
+                avatarHash = hash16,
+                avatarBytes = avatarBytes
+            )
+        )
+        assertTrue(encoded.toByteArray(Charsets.UTF_8).size <= 8_192)
+        val decoded = TorRichChatCodec.parseProfileSync(encoded)
+        assertNotNull(decoded)
+        assertEquals("Alice Tor", decoded!!.nickname)
+        assertEquals("emerald", decoded.avatarStyle)
+        assertEquals(hash16, decoded.avatarHash)
+        assertArrayEquals(avatarBytes, decoded.avatarBytes)
     }
 }

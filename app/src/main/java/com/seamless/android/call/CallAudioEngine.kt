@@ -268,6 +268,8 @@ class CallAudioEngine(
 
     private val running = AtomicBoolean(false)
     private val ioRunning = AtomicBoolean(false)
+    @Volatile
+    private var lastPlayedSequence: Long = -1L
     private val muted = AtomicBoolean(false)
     private val focusDucked = AtomicBoolean(false)
     private val speakerphone = AtomicBoolean(false)
@@ -342,6 +344,7 @@ class CallAudioEngine(
         speakerphone.set(initialSpeakerphone)
         useDirectP2pFraming.set(isDirectP2p)
         outboundSequence.set(0L)
+        lastPlayedSequence = -1L
         outboundQueue.clear()
         jitterQueue.clear()
         synchronized(dedupLock) {
@@ -632,7 +635,8 @@ class CallAudioEngine(
     }
 
     private fun refreshAvailableRoutes(): Set<AudioRoute> {
-        val routes = linkedSetOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER)
+        val routes = linkedSetOf(AudioRoute.SPEAKER)
+        var hasEarpiece = false
         runCatching {
             val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.availableCommunicationDevices
@@ -641,6 +645,7 @@ class CallAudioEngine(
             }
             devices.forEach { dev ->
                 when (dev.type) {
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> hasEarpiece = true
                     AudioDeviceInfo.TYPE_BLE_HEADSET,
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
                         if (hasBluetoothConnectPermission()) routes.add(AudioRoute.BLUETOOTH)
@@ -651,8 +656,34 @@ class CallAudioEngine(
                 }
             }
         }
+        if (hasEarpiece || routes.size == 1) {
+            routes.add(AudioRoute.EARPIECE)
+        }
         _availableRoutes.value = routes
         return routes
+    }
+
+    @Suppress("MissingPermission")
+    fun getConnectedBluetoothName(): String? {
+        if (!hasBluetoothConnectPermission()) return null
+        return runCatching {
+            val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.availableCommunicationDevices
+            } else {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+            }
+            devices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            }?.productName?.toString()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    fun setDialingProximityActive(active: Boolean) {
+        if (active && _audioRoute.value == AudioRoute.EARPIECE) {
+            updateProximityLock(AudioRoute.EARPIECE)
+        } else if (!active && !running.get()) {
+            releaseProximityLock()
+        }
     }
 
     fun setTransportMode(isDirectP2p: Boolean) {
@@ -665,6 +696,8 @@ class CallAudioEngine(
      */
     fun onRemoteAudioFrame(sequence: Long, timestampMs: Long, encodedData: ByteArray) {
         if (!running.get() || encodedData.size < 6) return
+        val played = lastPlayedSequence
+        if (played >= 0L && sequence <= played) return
 
         val arrivalElapsedMs = SystemClock.elapsedRealtime()
         synchronized(dedupLock) {
@@ -814,7 +847,7 @@ class CallAudioEngine(
         } catch (_: Exception) {}
 
         var prebuffering = true
-        var lastPlayedSequence = -1L
+        lastPlayedSequence = -1L
         var lastTailSample: Short = 0
         var lastVoicedPcm: ShortArray? = null
         var inRemoteDtx = false
@@ -955,9 +988,10 @@ class CallAudioEngine(
 
             val backlog = jitterQueue.size
             if (backlog >= softMaxFrames && frame.voiceLevel < 0.03f) {
-                val nextFrame = jitterQueue.poll()
-                if (nextFrame != null && !nextFrame.isDtxSid) {
-                    frame = nextFrame
+                val peeked = jitterQueue.peek()
+                if (peeked != null && !peeked.isDtxSid) {
+                    jitterQueue.poll()
+                    frame = peeked
                 }
             }
 
@@ -1110,6 +1144,7 @@ class CallAudioEngine(
         }
     }
 
+    @Synchronized
     private fun updateProximityLock(route: AudioRoute) {
         // Hold proximity screen-off lock ONLY when using the built-in earpiece (never Bluetooth A2DP/SCO, wired headset, or speaker)
         if (route != AudioRoute.EARPIECE) {
@@ -1121,7 +1156,7 @@ class CallAudioEngine(
                 val lock = proximityWakeLock ?: powerManager.newWakeLock(
                     PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
                     "Seamless:VoiceCallProximity"
-                ).also { proximityWakeLock = it }
+                ).apply { setReferenceCounted(false) }.also { proximityWakeLock = it }
                 if (!lock.isHeld) {
                     lock.acquire(60 * 60 * 1000L)
                 }
@@ -1131,6 +1166,7 @@ class CallAudioEngine(
         }
     }
 
+    @Synchronized
     private fun releaseProximityLock() {
         try {
             proximityWakeLock?.let {

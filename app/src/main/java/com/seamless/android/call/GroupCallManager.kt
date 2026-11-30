@@ -1,20 +1,34 @@
 package com.seamless.android.call
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.seamless.android.MainActivity
+import com.seamless.android.R
+import java.security.MessageDigest
+import javax.crypto.Mac
 import com.seamless.android.crypto.AegisGroupCallCrypto
 import com.seamless.android.crypto.AegisTorCrypto
 import com.seamless.android.net.OnionContactManager
@@ -28,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -176,7 +191,7 @@ class GroupCallManager private constructor(private val context: Context) {
         const val SCOPE_GROUP_CALL = "GROUP_CALL"
         private const val RING_TIMEOUT_MS = 45_000L
         private const val PEER_STALE_TIMEOUT_MS = 22_000L
-        private const val HUB_STALE_TIMEOUT_MS = 6_500L
+        internal const val HUB_STALE_TIMEOUT_MS = 6_500L
         private const val BANNER_STALE_MS = 35_000L
         private const val HEARTBEAT_INTERVAL_MS = 3_800L
         private const val ANNOUNCE_REFRESH_MS = 12_000L
@@ -285,6 +300,12 @@ class GroupCallManager private constructor(private val context: Context) {
         ): Map<String, ActiveGroupRoomBanner> = current.filter { (gid, banner) ->
             gid == activeSessionGroupId || (nowMs - banner.lastUpdatedAtMs) <= maxAgeMs
         }
+
+        internal fun isHubCandidateFresh(
+            lastSeenAtMs: Long,
+            nowMs: Long,
+            staleTimeoutMs: Long = HUB_STALE_TIMEOUT_MS
+        ): Boolean = (nowMs - lastSeenAtMs) <= staleTimeoutMs
 
         /**
          * Pure deterministic SFU Hub + Standby Hub election across room participants.
@@ -475,6 +496,7 @@ class GroupCallManager private constructor(private val context: Context) {
         fun release() {
             reassembler.reset()
             decodeChannel.close()
+            decodeScope.cancel()
         }
     }
 
@@ -553,8 +575,73 @@ class GroupCallManager private constructor(private val context: Context) {
     private var p2pRecvJob: Job? = null
     private var stunJob: Job? = null
     private var voiceLevelsJob: Job? = null
+    private var bannerPruneJob: Job? = null
+    private var groupCallNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastGroupNetworkHandle: Long = 0L
     private var wasVideoPausedByBg = false
     private var ringtone: Ringtone? = null
+
+    private fun scheduleBannerPruning() {
+        if (bannerPruneJob?.isActive == true) return
+        bannerPruneJob = scope.launch {
+            while (isActive) {
+                delay(15_000L)
+                val now = System.currentTimeMillis()
+                val activeId = _sessionFlow.value?.groupId
+                _activeRoomsByGroupFlow.update { map ->
+                    pruneStaleBanners(map, activeId, now, BANNER_STALE_MS)
+                }
+                if (_activeRoomsByGroupFlow.value.isEmpty()) break
+            }
+        }
+    }
+
+    private fun registerGroupCallNetworkCallback() {
+        if (groupCallNetworkCallback != null) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        lastGroupNetworkHandle = cm.activeNetwork?.networkHandle ?: 0L
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                val active = _sessionFlow.value ?: return
+                if (active.state == GroupCallState.ACTIVE && !active.forceTorOnly) {
+                    _sessionFlow.update { it?.copy(statusMessage = "Reconnecting encrypted route…") }
+                }
+            }
+
+            override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                val prev = lastGroupNetworkHandle
+                lastGroupNetworkHandle = handle
+                if (prev != 0L && prev != handle) {
+                    val active = _sessionFlow.value ?: return
+                    if (active.state == GroupCallState.ACTIVE && !active.forceTorOnly) {
+                        _sessionFlow.update { it?.copy(statusMessage = "Reconnecting encrypted route…") }
+                        scope.launch {
+                            delay(350L)
+                            callMutex.withLock {
+                                val cur = _sessionFlow.value
+                                if (cur != null && cur.callId == active.callId && !cur.forceTorOnly) {
+                                    closeUdpLocked()
+                                    openDirectUdpSocket(cur.callId)
+                                    startUdpProbingLoop(cur.callId)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        groupCallNetworkCallback = cb
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
+    }
+
+    private fun unregisterGroupCallNetworkCallback() {
+        val cb = groupCallNetworkCallback ?: return
+        groupCallNetworkCallback = null
+        lastGroupNetworkHandle = 0L
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
 
     private var lastActiveSpeakerSwitchAtMs = 0L
     private var lastActiveSpeakerOnion: String? = null
@@ -661,6 +748,8 @@ class GroupCallManager private constructor(private val context: Context) {
                 }
 
                 CallForegroundService.start(context)
+                registerGroupCallNetworkCallback()
+                scheduleBannerPruning()
                 groupService.speculativeWarmGroupCircuits(groupId, includeBulk = true)
                 startAudioPipelineLocked(isVideo)
                 startVideoPipelineIfNeededLocked(isVideo, frontCam = true, forceTor = effectiveForceTor)
@@ -763,6 +852,8 @@ class GroupCallManager private constructor(private val context: Context) {
                 val mySeed = crypto.ensureLocalEpochKey(current.epoch)
 
                 TorGroupMessaging.getInstance(context).speculativeWarmGroupCircuits(current.groupId, includeBulk = true)
+                registerGroupCallNetworkCallback()
+                scheduleBannerPruning()
                 startAudioPipelineLocked(enableVideo)
                 startVideoPipelineIfNeededLocked(enableVideo, current.isFrontCamera, current.forceTorOnly)
 
@@ -971,6 +1062,20 @@ class GroupCallManager private constructor(private val context: Context) {
             )
         }
     }
+
+    fun setAudioRoute(route: AudioRoute) {
+        val mixer = audioMixer ?: return
+        mixer.setAudioRoute(route)
+        _sessionFlow.update {
+            it?.copy(
+                audioRoute = mixer.audioRoute.value,
+                availableAudioRoutes = mixer.availableRoutes.value,
+                isSpeakerphone = mixer.audioRoute.value == AudioRoute.SPEAKER
+            )
+        }
+    }
+
+    fun getConnectedBluetoothName(): String? = audioMixer?.getConnectedBluetoothName()
 
     fun cycleAudioRoute() {
         val mixer = audioMixer ?: return
@@ -1295,11 +1400,12 @@ class GroupCallManager private constructor(private val context: Context) {
                                 state = GroupCallState.INCOMING_RINGING,
                                 epoch = 1,
                                 forceTorOnly = forceTor,
-                                isLocalVideoEnabled = isVideo,
+                                isLocalVideoEnabled = false,
                                 isSpeakerphone = true,
                                 startedAtMs = now,
                                 statusMessage = if (isVideo) "${senderInfo.nickname} started a group video call" else "${senderInfo.nickname} started a group voice call"
                             )
+                            scheduleBannerPruning()
                             updateRoomTopologyAndEmojisLocked()
                             if (!forceTor) {
                                 openDirectUdpSocket(callId)
@@ -1873,7 +1979,19 @@ class GroupCallManager private constructor(private val context: Context) {
             dispatchOutboundAudioFrame(seq, ts, isDtxSid, payload)
         }
         audioMixer = mixer
-        mixer.start(initialSpeakerphone = true, initialMuted = false)
+        val started = mixer.start(initialSpeakerphone = true, initialMuted = false)
+        if (!started) {
+            Log.w(TAG, "Group voice mixer failed to start (RECORD_AUDIO permission missing)")
+            _sessionFlow.update { it?.copy(statusMessage = "Microphone permission required") }
+        } else {
+            _sessionFlow.update {
+                it?.copy(
+                    audioRoute = mixer.audioRoute.value,
+                    availableAudioRoutes = mixer.availableRoutes.value,
+                    isSpeakerphone = mixer.audioRoute.value == AudioRoute.SPEAKER
+                )
+            }
+        }
 
         voiceLevelsJob?.cancel()
         voiceLevelsJob = scope.launch {
@@ -1995,13 +2113,15 @@ class GroupCallManager private constructor(private val context: Context) {
                 isVideoSubscribed = !current.isMinimized
             )
         )
+        // Use globally identical inputs across all nodes so hub election never split-brains;
+        // exclude stale hubs beyond HUB_STALE_TIMEOUT_MS so standby failover sticks cleanly.
         hubMetrics.add(
             HubCandidateMetrics(
                 onionAddress = myCanonical,
-                medianRttMs = 40,
-                directUdpCount = peersByOnion.values.count { it.verifiedUdpEndpoint != null },
+                medianRttMs = 0,
+                directUdpCount = 0,
                 hasCompleteKeys = true,
-                joinedAtMs = current.startedAtMs
+                joinedAtMs = 0L
             )
         )
 
@@ -2037,15 +2157,17 @@ class GroupCallManager private constructor(private val context: Context) {
                     isVideoSubscribed = p.isVideoSubscribed
                 )
             )
-            hubMetrics.add(
-                HubCandidateMetrics(
-                    onionAddress = p.onionAddress,
-                    medianRttMs = p.rttMs,
-                    directUdpCount = if (isDirect) 1 else 0,
-                    hasCompleteKeys = hasKey,
-                    joinedAtMs = p.joinedAtMs
+            if (isHubCandidateFresh(p.lastSeenAtMs, now)) {
+                hubMetrics.add(
+                    HubCandidateMetrics(
+                        onionAddress = p.onionAddress,
+                        medianRttMs = 0,
+                        directUdpCount = 0,
+                        hasCompleteKeys = hasKey,
+                        joinedAtMs = 0L
+                    )
                 )
-            )
+            }
         }
 
         rttSamples.sort()
@@ -2151,7 +2273,7 @@ class GroupCallManager private constructor(private val context: Context) {
                 // Failover hub if current elected hub goes silent
                 if (cur.topologyMode == GroupTopologyMode.ELECTED_SFU_HUB && !cur.amIElectedHub) {
                     val hubPeer = cur.electedHubOnion?.let { peersByOnion[it] }
-                    if (hubPeer != null && now - hubPeer.lastSeenAtMs > HUB_STALE_TIMEOUT_MS && !cur.standbyHubOnion.isNullOrBlank()) {
+                    if (hubPeer != null && !isHubCandidateFresh(hubPeer.lastSeenAtMs, now) && !cur.standbyHubOnion.isNullOrBlank()) {
                         _sessionFlow.update { s ->
                             s?.copy(
                                 electedHubOnion = s.standbyHubOnion,
@@ -2277,12 +2399,14 @@ class GroupCallManager private constructor(private val context: Context) {
                     peer.verifiedUdpEndpoint?.let { endpoints.add(it) }
                     endpoints.addAll(peer.udpCandidates)
                     for (ep in endpoints) {
-                        val pkt = ByteBuffer.allocate(1 + 8 + 4 + 8)
+                        val headerBytes = ByteBuffer.allocate(1 + 8 + 4 + 8)
                             .put(UDP_MAGIC_PROBE)
                             .putLong(crypto.roomHash8)
                             .putInt(crypto.localSenderTag4)
                             .putLong(now)
                             .array()
+                        val mac = computeUdpProbeTag(cur.groupId, cur.callId, headerBytes)
+                        val pkt = headerBytes + mac
                         runCatching { udpSocket?.send(DatagramPacket(pkt, pkt.size, ep)) }
                     }
                 }
@@ -2314,7 +2438,8 @@ class GroupCallManager private constructor(private val context: Context) {
                     val fromEp = InetSocketAddress(pkt.address, pkt.port)
                     when (data[0]) {
                         UDP_MAGIC_PROBE -> {
-                            if (data.size < 21) continue
+                            if (data.size < 37) continue
+                            if (!verifyUdpProbeTag(s.groupId, s.callId, data)) continue
                             val bb = ByteBuffer.wrap(data, 1, 20)
                             if (bb.long != crypto.roomHash8) continue
                             val peerTag = bb.int
@@ -2323,16 +2448,18 @@ class GroupCallManager private constructor(private val context: Context) {
                             if (!peer.udpCandidates.contains(fromEp) && peer.udpCandidates.size < MAX_UDP_CANDIDATES) {
                                 peer.udpCandidates.add(0, fromEp)
                             }
-                            val ack = ByteBuffer.allocate(21)
+                            val ackHeader = ByteBuffer.allocate(21)
                                 .put(UDP_MAGIC_PROBE_ACK)
                                 .putLong(crypto.roomHash8)
                                 .putInt(crypto.localSenderTag4)
                                 .putLong(echoTs)
                                 .array()
+                            val ack = ackHeader + computeUdpProbeTag(s.groupId, s.callId, ackHeader)
                             runCatching { socket.send(DatagramPacket(ack, ack.size, fromEp)) }
                         }
                         UDP_MAGIC_PROBE_ACK -> {
-                            if (data.size < 21) continue
+                            if (data.size < 37) continue
+                            if (!verifyUdpProbeTag(s.groupId, s.callId, data)) continue
                             val bb = ByteBuffer.wrap(data, 1, 20)
                             if (bb.long != crypto.roomHash8) continue
                             val peerTag = bb.int
@@ -2583,12 +2710,34 @@ class GroupCallManager private constructor(private val context: Context) {
     ): Boolean = TorMessagingService.getInstance(context)
         .sendCallSignalFrame(targetOnion, buildGroupSignalBytes(type, groupId, callId, extras))
 
+    private fun computeUdpProbeTag(groupId: String, callId: String, header21: ByteArray): ByteArray {
+        val roomKey = deriveRoomSignalKey(groupId, callId)
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(roomKey.encoded, "HmacSHA256"))
+        mac.update("seamless-udp-probe-v1".toByteArray(Charsets.UTF_8))
+        return mac.doFinal(header21).copyOfRange(0, 16)
+    }
+
+    private fun verifyUdpProbeTag(groupId: String, callId: String, packet: ByteArray): Boolean {
+        if (packet.size < 37) return false
+        val expected = computeUdpProbeTag(groupId, callId, packet.copyOfRange(0, 21))
+        val actual = packet.copyOfRange(21, 37)
+        return MessageDigest.isEqual(expected, actual)
+    }
+
     private fun startIncomingRingtoneAndVibration() {
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val dndActive = nm != null && nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+            if (dndActive) return
             if (am.ringerMode == AudioManager.RINGER_MODE_NORMAL) {
                 val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 ringtone = RingtoneManager.getRingtone(context, uri)?.apply {
+                    audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
                     play()
                 }
@@ -2625,6 +2774,37 @@ class GroupCallManager private constructor(private val context: Context) {
         } catch (_: Exception) {}
     }
 
+    private fun showMissedGroupCallNotification(session: GroupCallSessionInfo) {
+        if (com.seamless.android.util.AppForegroundTracker.isAppInForeground(context)) return
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channelId = "seamless_missed_calls_channel"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, "Missed Encrypted Calls", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val openPi = PendingIntent.getActivity(
+                context,
+                (session.groupId.hashCode() and 0x7FFF),
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Missed group call")
+                .setContentText(session.groupName.ifBlank { "Encrypted Group" })
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            nm.notify(8950 + (session.groupId.hashCode() and 0xFF), notif)
+        }
+    }
+
     private fun startIncomingRingTimeout(callId: String) {
         ringTimeoutJob?.cancel()
         ringTimeoutJob = scope.launch {
@@ -2632,6 +2812,7 @@ class GroupCallManager private constructor(private val context: Context) {
             callMutex.withLock {
                 val s = _sessionFlow.value
                 if (s?.callId == callId && s.state == GroupCallState.INCOMING_RINGING) {
+                    showMissedGroupCallNotification(s)
                     cleanupLocked()
                     _sessionFlow.value = null
                     CallForegroundService.stop(context)
@@ -2656,6 +2837,7 @@ class GroupCallManager private constructor(private val context: Context) {
         ringTimeoutJob?.cancel(); ringTimeoutJob = null
         torSenderJob?.cancel(); torSenderJob = null
         voiceLevelsJob?.cancel(); voiceLevelsJob = null
+        unregisterGroupCallNetworkCallback()
         stopRingingAndVibration()
         closeUdpLocked()
 
