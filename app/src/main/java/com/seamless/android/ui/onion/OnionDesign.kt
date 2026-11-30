@@ -1,33 +1,64 @@
 @file:Suppress("RedundantSuppression", "UNUSED_SUPPRESSION", "DEPRECATION", "unused", "UnusedSymbol", "UnusedImport", "UNUSED_PARAMETER", "UNUSED_VARIABLE", "UNUSED_ANONYMOUS_PARAMETER", "UNUSED_EXPRESSION", "UNUSED_VALUE", "ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE", "VARIABLE_WITH_REDUNDANT_INITIALIZER", "VariableNeverRead", "AssignedValueIsNeverRead", "CanBeVal", "VarCouldBeVal", "CanBeParameter", "MemberVisibilityCanBePrivate", "SameParameterValue", "RedundantVisibilityModifier", "RedundantModalityModifier", "RedundantUnitReturnType", "RedundantExplicitType", "RedundantNullableReturnType", "RedundantSuspendModifier", "RedundantSamConstructor", "RedundantLambdaArrow", "RedundantIf", "RedundantElseInIf", "ConstantConditionIf", "KotlinConstantConditions", "SENSELESS_COMPARISON", "USELESS_IS_CHECK", "USELESS_CAST", "USELESS_ELVIS", "UnnecessaryVariable", "UnnecessaryParentheses", "UNNECESSARY_SAFE_CALL", "UNNECESSARY_NOT_NULL_ASSERTION", "UNCHECKED_CAST", "NAME_SHADOWING", "CascadeIf", "LiftReturnOrAssignment", "ReplaceWithOperatorAssignment", "ConvertTwoComparisonsToRangeCheck", "SimplifiableCallChain", "UsePropertyAccessSyntax", "RemoveExplicitTypeArguments", "RemoveRedundantQualifierName", "RemoveCurlyBracesFromTemplate", "RemoveEmptyClassBody", "RemoveSingleExpressionStringTemplate", "ReplaceSizeZeroCheckWithIsEmpty", "ReplaceSizeCheckWithIsNotEmpty", "ReplaceIsEmptyWithIfEmpty", "ReplaceGetOrSet", "ReplacePutWithAssignment", "ReplaceJavaStaticMethodWithKotlinAnalog", "ReplaceCallWithBinaryOperator", "MoveVariableDeclarationIntoWhen", "MoveLambdaOutsideParentheses", "JoinDeclarationAndAssignment", "FoldInitializerAndIfToElvis", "ConvertToStringTemplate", "LoopToCallChain", "MapGetWithNotNullAssertionOperator", "NestedLambdaShadowedImplicitParameter", "LocalVariableName", "PrivatePropertyName", "FunctionName", "PropertyName", "ConstPropertyName", "ObjectPropertyName", "ClassName", "EnumEntryName", "SpellCheckingInspection", "GrazieInspection", "MissingPermission", "NotificationPermission", "NewApi", "InlinedApi", "WrongConstant", "HardwareIds", "ScopedStorage", "UnspecifiedRegisterReceiverFlag", "MutableImplicitPendingIntent", "CustomX509TrustManager", "TrustAllX509TrustManager", "BadHostnameVerifier", "WakelockTimeout", "Wakelock", "Recycle", "Range", "ServiceCast", "StaticFieldLeak", "DefaultLocale", "SimpleDateFormat", "ObsoleteSdkInt", "UseKtx", "ApplySharedPref", "AutoboxingStateCreation", "AutoboxingStateValueProperty", "FrequentlyChangedStateReadInComposition", "RememberReturnType", "MutableCollectionMutableState", "ProduceStateDoesNotAssignValue", "UnrememberedMutableState", "UseOfNonLambdaOffsetOverload", "ModifierParameter", "ModifierFactoryUnreferencedReceiver", "ConfigurationScreenWidthHeight", "UnnecessaryArrayInit", "UnnecessaryComposedModifier", "SuspiciousIndentation", "ImplicitSamInstance", "SwitchIntDef", "BatteryLife", "VectorPath", "ContentDescription", "HardcodedText", "SetTextI18n", "UnsafeOptInUsageError", "UnsafeOptInUsageWarning", "RestrictedApi")
 package com.seamless.android.ui.onion
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.rememberAsyncImagePainter
 import com.seamless.android.ui.theme.PerceptualColorScience
 import com.seamless.android.ui.theme.ThemePreferenceManager
+import java.io.File
 
 internal object OnionUi {
     private val isDark: Boolean
@@ -238,7 +269,9 @@ internal fun OnionAvatar(
     online: Boolean,
     avatarId: String = "aurora",
     size: Dp = 52.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    avatarPath: String? = null,
+    onClick: (() -> Unit)? = null
 ) {
     val (start, end, mark) = when (avatarId) {
         "ember" -> Triple(Color(0xFFFF7A2F), Color(0xFF9A3412), "✦")
@@ -248,8 +281,15 @@ internal fun OnionAvatar(
         "copper" -> Triple(Color(0xFF6366F1), Color(0xFF312E81), "●")
         else -> Triple(Color(0xFF2B6EF6), Color(0xFF1E3A8A), "✦")
     }
+    val hasValidPhoto = remember(avatarPath) {
+        !avatarPath.isNullOrBlank() &&
+            (avatarPath.startsWith("content://") || avatarPath.startsWith("file://") || File(avatarPath).exists())
+    }
     val dotSize = (size.value * 0.27f).coerceIn(11f, 15f).dp
-    Box(modifier = modifier, contentAlignment = Alignment.BottomEnd) {
+    Box(
+        modifier = modifier.then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
+        contentAlignment = Alignment.BottomEnd
+    ) {
         Box(
             modifier = Modifier
                 .size(size)
@@ -264,21 +304,31 @@ internal fun OnionAvatar(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                mark,
-                color = Color.White.copy(alpha = 0.24f),
-                fontWeight = FontWeight.Bold,
-                fontSize = (size.value * 0.56f).sp,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(end = size * 0.10f, top = size * 0.04f)
-            )
-            Text(
-                label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: mark,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = (size.value * 0.38f).sp
-            )
+            if (hasValidPhoto) {
+                val model: Any = if (avatarPath!!.startsWith("/")) File(avatarPath) else android.net.Uri.parse(avatarPath)
+                Image(
+                    painter = rememberAsyncImagePainter(model = model),
+                    contentDescription = label,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().clip(CircleShape)
+                )
+            } else {
+                Text(
+                    mark,
+                    color = Color.White.copy(alpha = 0.24f),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (size.value * 0.56f).sp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = size * 0.10f, top = size * 0.04f)
+                )
+                Text(
+                    label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: mark,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (size.value * 0.38f).sp
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -303,4 +353,327 @@ internal fun isExpressiveEmoji(text: String): Boolean {
         index += Character.charCount(codePoint)
     }
     return false
+}
+
+internal data class ProfilePreviewSpec(
+    val title: String,
+    val subtitle: String = "",
+    val avatarPath: String? = null,
+    val avatarId: String = "aurora",
+    val online: Boolean = false
+)
+
+private fun avatarStyleVisuals(avatarId: String): Triple<Color, Color, String> = when (avatarId) {
+    "ember" -> Triple(Color(0xFFFF7A2F), Color(0xFF9A3412), "✦")
+    "tide" -> Triple(Color(0xFF0EA5E9), Color(0xFF0369A1), "◌")
+    "orchid" -> Triple(Color(0xFF8B5CF6), Color(0xFF4C1D95), "✧")
+    "mint" -> Triple(Color(0xFF10B981), Color(0xFF065F46), "◇")
+    "copper" -> Triple(Color(0xFF6366F1), Color(0xFF312E81), "●")
+    else -> Triple(Color(0xFF2B6EF6), Color(0xFF1E3A8A), "✦")
+}
+
+private fun isExistingAvatarRef(avatarPath: String?): Boolean {
+    if (avatarPath.isNullOrBlank()) return false
+    return avatarPath.startsWith("content://") ||
+        avatarPath.startsWith("file://") ||
+        File(avatarPath).exists()
+}
+
+/**
+ * WhatsApp-style floating quick-view profile popup: shows a large square photo preview,
+ * contact name scrim, quick action bar, and expands to the full-screen pinch-to-zoom viewer.
+ */
+@Composable
+internal fun WhatsAppProfileQuickDialog(
+    spec: ProfilePreviewSpec,
+    onDismiss: () -> Unit,
+    onExpandFullscreen: () -> Unit,
+    onMessageClick: () -> Unit,
+    onVoiceCallClick: () -> Unit,
+    onVideoCallClick: () -> Unit,
+    onInfoClick: () -> Unit = onExpandFullscreen
+) {
+    val hasValidPhoto = remember(spec.avatarPath) { isExistingAvatarRef(spec.avatarPath) }
+    val (start, end, mark) = avatarStyleVisuals(spec.avatarId)
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.width(292.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = OnionUi.CanvasRaised,
+            border = BorderStroke(1.dp, OnionUi.Hairline),
+            shadowElevation = 24.dp
+        ) {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .size(292.dp)
+                        .background(Brush.linearGradient(listOf(start, end)))
+                        .clickable { onExpandFullscreen() }
+                ) {
+                    if (hasValidPhoto) {
+                        val path = spec.avatarPath!!
+                        val model: Any = if (path.startsWith("/")) File(path) else android.net.Uri.parse(path)
+                        Image(
+                            painter = rememberAsyncImagePainter(model = model),
+                            contentDescription = spec.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = spec.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: mark,
+                                color = Color.White,
+                                fontSize = 92.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
+                                )
+                            )
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = spec.title,
+                                color = Color.White,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (spec.subtitle.isNotBlank()) {
+                                Text(
+                                    text = spec.subtitle,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (spec.online) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(OnionUi.Online)
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.48f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Fullscreen,
+                            contentDescription = "Expand photo",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .background(OnionUi.Surface),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onMessageClick) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Message",
+                            tint = OnionUi.AccentBlue
+                        )
+                    }
+                    IconButton(onClick = onVoiceCallClick) {
+                        Icon(
+                            imageVector = Icons.Rounded.Call,
+                            contentDescription = "Voice Call",
+                            tint = OnionUi.Online
+                        )
+                    }
+                    IconButton(onClick = onVideoCallClick) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = "Video Call",
+                            tint = OnionUi.Info
+                        )
+                    }
+                    IconButton(onClick = onInfoClick) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "Profile info",
+                            tint = OnionUi.TextPrimary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Full-screen WhatsApp-style profile photo viewer with pinch-to-zoom, bounded pan,
+ * and double-tap zoom toggle.
+ */
+@Composable
+internal fun FullscreenProfilePhotoViewer(
+    title: String,
+    avatarPath: String?,
+    avatarId: String = "aurora",
+    subtitle: String? = null,
+    onDismiss: () -> Unit
+) {
+    val hasValidPhoto = remember(avatarPath) { isExistingAvatarRef(avatarPath) }
+    var scale by remember(avatarPath) { mutableFloatStateOf(1f) }
+    var offsetX by remember(avatarPath) { mutableFloatStateOf(0f) }
+    var offsetY by remember(avatarPath) { mutableFloatStateOf(0f) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            val containerW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(hasValidPhoto, containerW, containerH) {
+                        if (!hasValidPhoto) return@pointerInput
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (scale > 1.2f) {
+                                    scale = 1f
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                } else {
+                                    scale = 2.5f
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(hasValidPhoto, containerW, containerH) {
+                        if (!hasValidPhoto) return@pointerInput
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 4.5f)
+                            scale = newScale
+                            if (newScale <= 1.01f) {
+                                offsetX = 0f
+                                offsetY = 0f
+                            } else {
+                                val maxX = (containerW * (newScale - 1f)) / 2f
+                                val maxY = (containerH * (newScale - 1f)) / 2f
+                                offsetX = (offsetX + pan.x).coerceIn(-maxX, maxX)
+                                offsetY = (offsetY + pan.y).coerceIn(-maxY, maxY)
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (hasValidPhoto) {
+                    val path = avatarPath!!
+                    val model: Any = if (path.startsWith("/")) File(path) else android.net.Uri.parse(path)
+                    Image(
+                        painter = rememberAsyncImagePainter(model = model),
+                        contentDescription = title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offsetX
+                                translationY = offsetY
+                            }
+                    )
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        OnionAvatar(
+                            label = title,
+                            online = false,
+                            avatarId = avatarId,
+                            size = 220.dp
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            text = "No profile photo set",
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 14.sp
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
+                        )
+                    )
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Close",
+                        tint = Color.White
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val caption = subtitle?.takeIf { it.isNotBlank() }
+                        ?: if (hasValidPhoto) "Pinch or double-tap to zoom" else "End-to-End Encrypted"
+                    Text(
+                        text = caption,
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
 }

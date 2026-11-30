@@ -113,6 +113,10 @@ fun OnionChatScreen(
     val messagingService = remember { TorMessagingService.getInstance(context) }
     val messageRepository = remember { TorMessageRepository.getInstance(context) }
     val contactManager = remember { OnionContactManager.getInstance(context) }
+    val allContacts by contactManager.contactsFlow.collectAsState()
+    val liveContact = remember(allContacts, contact) {
+        allContacts.firstOrNull { it.id == contact.id } ?: contact
+    }
     val serviceState by messagingService.serviceState.collectAsState()
     val torStatus by messagingService.torStatus.collectAsState()
     val connectedPeers by messagingService.connectedPeersFlow.collectAsState()
@@ -154,6 +158,7 @@ fun OnionChatScreen(
     var pendingPdfBurnArmed by remember(contact.id) { mutableStateOf(false) }
     var activePdfTarget by remember(contact.id) { mutableStateOf<Triple<TorMessageEntity, Int, File>?>(null) }
     var activeVideoTarget by remember(contact.id) { mutableStateOf<Triple<TorMessageEntity, String, File>?>(null) }
+    var showProfilePhotoViewer by remember(contact.id) { mutableStateOf(false) }
 
     fun openVideoMessage(target: TorMessageEntity) {
         val file = target.attachmentPath
@@ -522,18 +527,22 @@ fun OnionChatScreen(
                     title = {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showTrustMenu = true }
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             OnionAvatar(
-                                label = contact.nickname,
+                                label = liveContact.nickname,
                                 online = isPeerOnline,
-                                avatarId = contact.avatarId,
-                                size = 40.dp
+                                avatarId = liveContact.avatarId,
+                                size = 40.dp,
+                                avatarPath = liveContact.avatarPath,
+                                onClick = { showProfilePhotoViewer = true }
                             )
                             Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { showTrustMenu = true }
+                            ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = contact.nickname,
@@ -702,7 +711,7 @@ fun OnionChatScreen(
                 canSend = messageText.isNotBlank(),
                 enabled = trustState != TorContactTrustState.BLOCKED && contactAddressReady,
                 mediaEnabled = !isSending,
-                isSending = isSending,
+                isSending = false,
                 burnOnReadArmed = burnOnReadArmed,
                 onToggleBurnOnRead = { burnOnReadArmed = !burnOnReadArmed },
                 isRecordingVoice = isRecordingVoice,
@@ -769,7 +778,7 @@ fun OnionChatScreen(
                         Toast.makeText(context, "Verify this contact before sending", Toast.LENGTH_SHORT).show()
                     } else if (!contactAddressReady) {
                         Toast.makeText(context, "Ask them to share again after Tor is ready", Toast.LENGTH_SHORT).show()
-                    } else if (messageText.isNotBlank() && !isSending) {
+                    } else if (messageText.isNotBlank()) {
                         val text = messageText
                         val replyId = replyingTo?.id
                         val useBurn = burnOnReadArmed
@@ -779,7 +788,6 @@ fun OnionChatScreen(
                         emojiEffectText = if (useBurn) "🔥" else text
                         emojiEffectToken++
                         messagingService.setTyping(contact.id, false)
-                        isSending = true
                         scope.launch {
                             try {
                                 messagingService.sendMessage(
@@ -792,8 +800,6 @@ fun OnionChatScreen(
                                 }
                             } catch (e: Exception) {
                                 Toast.makeText(context, "Failed to send: ${e.message}", Toast.LENGTH_SHORT).show()
-                            } finally {
-                                isSending = false
                             }
                         }
                     }
@@ -857,10 +863,12 @@ fun OnionChatScreen(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             OnionAvatar(
-                                label = contact.nickname,
+                                label = liveContact.nickname,
                                 online = isPeerOnline,
-                                avatarId = contact.avatarId,
-                                size = 68.dp
+                                avatarId = liveContact.avatarId,
+                                size = 68.dp,
+                                avatarPath = liveContact.avatarPath,
+                                onClick = { showProfilePhotoViewer = true }
                             )
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
@@ -996,7 +1004,7 @@ fun OnionChatScreen(
 
     if (showTrustMenu) {
         ContactSecuritySheet(
-            contact = contact,
+            contact = liveContact,
             isPeerOnline = isPeerOnline,
             trustState = trustState,
             safetyNumber = remember(contact.id) {
@@ -1029,7 +1037,11 @@ fun OnionChatScreen(
                     trustState = TorContactTrustState.BLOCKED
                 }
             },
-            onDismiss = { showTrustMenu = false }
+            onDismiss = { showTrustMenu = false },
+            onExpandAvatar = {
+                showTrustMenu = false
+                showProfilePhotoViewer = true
+            }
         )
     }
 
@@ -1276,6 +1288,16 @@ fun OnionChatScreen(
             fileName = safeName,
             mimeType = sourceMsg.attachmentMimeType ?: "video/mp4",
             onDismiss = { activeVideoTarget = null }
+        )
+    }
+
+    if (showProfilePhotoViewer) {
+        FullscreenProfilePhotoViewer(
+            title = liveContact.nickname,
+            subtitle = if (isPeerOnline) "Online · End-to-End Encrypted" else "End-to-End Encrypted",
+            avatarPath = liveContact.avatarPath,
+            avatarId = liveContact.avatarId,
+            onDismiss = { showProfilePhotoViewer = false }
         )
     }
 }
@@ -1843,7 +1865,8 @@ private fun ContactSecuritySheet(
     onVerify: () -> Unit,
     onUnverify: () -> Unit,
     onToggleBlock: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onExpandAvatar: () -> Unit = {}
 ) {
     val context = LocalContext.current
     ModalBottomSheet(
@@ -1863,7 +1886,9 @@ private fun ContactSecuritySheet(
                     label = contact.nickname,
                     online = isPeerOnline,
                     avatarId = contact.avatarId,
-                    size = 56.dp
+                    size = 56.dp,
+                    avatarPath = contact.avatarPath,
+                    onClick = onExpandAvatar
                 )
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {

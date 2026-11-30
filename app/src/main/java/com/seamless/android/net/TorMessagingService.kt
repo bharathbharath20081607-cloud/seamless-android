@@ -68,6 +68,7 @@ class TorMessagingService private constructor(private val context: Context) {
         // Enforce this at queue time so an accepted message is always sendable.
         private const val MAX_DIRECT_TEXT_BYTES = 3_700
         private const val MAX_MAILBOX_ATTACHMENT_BYTES = 2 * 1_024 * 1_024
+        private const val PRIMARY_KEEPALIVE_SILENCE_MS = 20_000L
         private val DIRECT_SEALED_MAGIC = byteArrayOf(0x53, 0x54, 0x44, 0x50) // STDP
         
         @Volatile
@@ -307,6 +308,8 @@ class TorMessagingService private constructor(private val context: Context) {
     private var mailboxPollJob: Job? = null
     private var mailboxHostJob: Job? = null
     private var hiddenServiceObserverJob: Job? = null
+    private var profileSyncObserverJob: Job? = null
+    private val inFlightProfileSyncAt = ConcurrentHashMap<String, Long>()
     private val pendingContactExchanges = ConcurrentHashMap.newKeySet<String>()
     private val queueWakeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val queueWakeChannel = Channel<Unit>(Channel.CONFLATED)
@@ -342,18 +345,65 @@ class TorMessagingService private constructor(private val context: Context) {
     private val pendingAttachmentParts = ConcurrentHashMap<String, MutableSet<String>>()
     private val activeRecipientDeliveries = ConcurrentHashMap.newKeySet<String>()
     private val recipientDeliveryLocks = ConcurrentHashMap<String, Mutex>()
+    private val recipientIntroLocks = ConcurrentHashMap<String, Mutex>()
     private val secureRandom = SecureRandom()
     private val peerBulkChannels = ConcurrentHashMap<String, Channel<ByteArray>>()
     private val peerBulkWorkers = ConcurrentHashMap<String, Job>()
     private val pendingBulkAckIds = ConcurrentHashMap<String, MutableList<UUID>>()
     private val bulkAckFlushJobs = ConcurrentHashMap<String, Job>()
+    private val pendingSenderChunkAcks = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val senderChunkAckFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val directSendCounters = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val directReplayWindows = ConcurrentHashMap<String, com.seamless.android.crypto.AegisTorCrypto.ReplayWindow512>()
     private val deferredFinalChunkIds = ConcurrentHashMap<String, UUID>()
     private val lastSpeculativeTypingDialAt = ConcurrentHashMap<String, Long>()
     private val lastSpeculativeBulkDialAt = ConcurrentHashMap<String, Long>()
+    private val lastPrimaryKeepaliveAt = ConcurrentHashMap<String, Long>()
+    private val lastSeenBulkConnectionIds = ConcurrentHashMap<String, String>()
     private val previewShownTransfers = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var ownMailboxOnion: String? = null
+
+    private enum class DeliveryLane { EXPRESS, BULK }
+
+    private fun laneKey(recipient: String, lane: DeliveryLane) = "$recipient|${lane.name}"
+
+    private fun isRecipientDeliveryActive(onion: String): Boolean =
+        DeliveryLane.values().any { activeRecipientDeliveries.contains(laneKey(onion, it)) }
+
+    private fun isAttachmentTransportFrame(m: OnionMessageQueue.QueuedMessage): Boolean {
+        if (m.lazyFileSpec != null) return true
+        val d = m.frameData
+        if (d.size < OnionMessageProtocol.HEADER_SIZE) return false
+        val c = d[33]
+        return c == OnionMessageProtocol.FrameType.FILE_META.code ||
+            c == OnionMessageProtocol.FrameType.FILE_CHUNK.code ||
+            c == OnionMessageProtocol.FrameType.FILE_PARITY.code
+    }
+
+    private suspend fun fetchLane(recipient: String, lane: DeliveryLane) =
+        if (lane == DeliveryLane.EXPRESS) {
+            messageQueue.getPendingExpressMessages(recipient)
+        } else {
+            messageQueue.getPendingBulkMessages(recipient)
+        }
+
+    private fun enqueueSenderChunkAck(id: String) {
+        pendingSenderChunkAcks.add(id)
+        if (senderChunkAckFlushScheduled.compareAndSet(false, true)) {
+            scope.launch {
+                delay(20L)
+                senderChunkAckFlushScheduled.set(false)
+                val batch = ArrayList<String>()
+                while (true) {
+                    batch.add(pendingSenderChunkAcks.poll() ?: break)
+                }
+                if (batch.isNotEmpty()) {
+                    messageQueue.markDeliveredBatch(batch)
+                    wakeQueueDispatcher()
+                }
+            }
+        }
+    }
 
     private fun canonicalPeerKey(peerOnion: String): String =
         OnionContactManager.OnionContact.canonicalizeOnionEndpoint(peerOnion)
@@ -504,6 +554,7 @@ class TorMessagingService private constructor(private val context: Context) {
             }
 
             observeHiddenServiceReadiness()
+            observeLocalProfileChanges()
             
             // Start processing loop (incoming messages)
             startProcessingLoop()
@@ -553,6 +604,105 @@ class TorMessagingService private constructor(private val context: Context) {
             }
         }
     }
+
+    private fun observeLocalProfileChanges() {
+        profileSyncObserverJob?.cancel()
+        profileSyncObserverJob = scope.launch {
+            com.seamless.android.profile.ProfileManager.getInstance(context)
+                .currentUserProfile
+                .drop(1)
+                .collect {
+                    if (_serviceState.value == ServiceState.RUNNING) {
+                        broadcastMyProfileAvatarNow()
+                    }
+                }
+        }
+    }
+
+    suspend fun broadcastMyProfileAvatarNow() {
+        contactManager.getAllContacts()
+            .asSequence()
+            .filter { !it.requiresRendezvous() }
+            .filter {
+                it.effectiveTrustState() != TorContactTrustState.BLOCKED &&
+                    it.effectiveTrustState() != TorContactTrustState.KEY_CHANGED
+            }
+            .forEach { contact ->
+                maybeSyncProfileToPeer(contact.onionAddress, forceIfChanged = true)
+            }
+    }
+
+    private fun isSilentProfileAvatar(fileName: String): Boolean =
+        fileName.startsWith(OnionContactManager.HD_PROFILE_AVATAR_PREFIX)
+
+    private fun maybeSyncProfileToPeer(peerOnion: String, forceIfChanged: Boolean = false) {
+        val canonical = canonicalPeerKey(peerOnion)
+        if (canonical.isBlank()) return
+        val contact = contactManager.getContactByOnion(canonical) ?: return
+        if (contact.requiresRendezvous() ||
+            contact.effectiveTrustState() == TorContactTrustState.BLOCKED ||
+            contact.effectiveTrustState() == TorContactTrustState.KEY_CHANGED
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val lastTry = inFlightProfileSyncAt[canonical] ?: 0L
+        if (!forceIfChanged && now - lastTry < 15_000L) return
+        inFlightProfileSyncAt[canonical] = now
+        scope.launch {
+            runCatching {
+                val myInfo = contactManager.getMyContactInfo()
+                val (avatarHash, avatarBytes) = contactManager.prepareMyCompactAvatarForSync()
+                val fingerprint = "$avatarHash|${myInfo.avatarId}|${myInfo.nickname}"
+                val prevSent = synchronized(directRichLock) {
+                    directRichPrefs.getString("prof_sent:$canonical", null)
+                }
+                if (avatarHash == "none") {
+                    synchronized(directRichLock) {
+                        directRichPrefs.edit().remove("prof_hd_sent:$canonical").apply()
+                    }
+                }
+                if (prevSent != fingerprint && !(prevSent == null && avatarHash == "none")) {
+                    val wireText = TorRichChatCodec.encodeProfileSync(
+                        TorRichChatCodec.ProfileSyncPayload(
+                            avatarHash = avatarHash,
+                            avatarStyle = myInfo.avatarId,
+                            nickname = myInfo.nickname,
+                            avatarBytes = avatarBytes
+                        )
+                    )
+                    val res = sendMessageToOnion(canonical, wireText, completesUiMessage = false)
+                    if (res.isSuccess) {
+                        synchronized(directRichLock) {
+                            directRichPrefs.edit().putString("prof_sent:$canonical", fingerprint).apply()
+                        }
+                    }
+                }
+                if (avatarHash != "none" && circuitManager.hasActiveConnection(canonical)) {
+                    val prevHdSent = synchronized(directRichLock) {
+                        directRichPrefs.getString("prof_hd_sent:$canonical", null)
+                    }
+                    if (prevHdSent != avatarHash) {
+                        val hdFile = contactManager.prepareMyHdAvatarFile(avatarHash)
+                        if (hdFile != null) {
+                            val hdRes = sendAttachmentFromFile(
+                                contactId = contact.id,
+                                sourceFile = hdFile,
+                                mimeType = "image/webp",
+                                fileName = "${OnionContactManager.HD_PROFILE_AVATAR_PREFIX}$avatarHash",
+                                keepSourceFile = true
+                            )
+                            if (hdRes.isSuccess) {
+                                synchronized(directRichLock) {
+                                    directRichPrefs.edit().putString("prof_hd_sent:$canonical", avatarHash).apply()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     
     /**
      * Stop the messaging service
@@ -571,6 +721,7 @@ class TorMessagingService private constructor(private val context: Context) {
         mailboxPollJob?.cancel()
         mailboxHostJob?.cancel()
         hiddenServiceObserverJob?.cancel()
+        profileSyncObserverJob?.cancel()
         peerBulkWorkers.values.forEach { it.cancel() }
         peerBulkWorkers.clear()
         peerBulkChannels.values.forEach { it.close() }
@@ -1042,7 +1193,8 @@ class TorMessagingService private constructor(private val context: Context) {
                 )
             }
 
-            if (groupId == null) {
+            val silentAvatarSync = isSilentProfileAvatar(meta.fileName)
+            if (groupId == null && !silentAvatarSync) {
                 messageRepository.saveSentMessage(
                     messageId = attachmentMessageId.toString(),
                     contact = contact,
@@ -1055,14 +1207,16 @@ class TorMessagingService private constructor(private val context: Context) {
             }
 
             val uiMsgId = attachmentMessageId.toString()
-            outgoingAttachmentMeta[uiMsgId] = transferId.toString() to staged.totalBytes
-            if (groupMessageId != null) {
-                outgoingAttachmentGroupAlias[uiMsgId] = groupMessageId
-                outgoingAttachmentMeta[groupMessageId] = transferId.toString() to staged.totalBytes
+            if (!silentAvatarSync) {
+                outgoingAttachmentMeta[uiMsgId] = transferId.toString() to staged.totalBytes
+                if (groupMessageId != null) {
+                    outgoingAttachmentGroupAlias[uiMsgId] = groupMessageId
+                    outgoingAttachmentMeta[groupMessageId] = transferId.toString() to staged.totalBytes
+                }
             }
 
             val metaFrame = OnionMessageProtocol.OnionFrame(
-                messageId = UUID.randomUUID(),
+                messageId = attachmentMessageId,
                 sequence = sequenceManager.nextOutbound(),
                 timestamp = now,
                 frameType = OnionMessageProtocol.FrameType.FILE_META,
@@ -1128,7 +1282,7 @@ class TorMessagingService private constructor(private val context: Context) {
                             lazyId = chunkMsgId,
                             lazySpec = chunkSpec,
                             uiMessageId = uiMsgId,
-                            completesUiMessage = true
+                            completesUiMessage = !silentAvatarSync
                         )
                     )
                 } else {
@@ -1263,6 +1417,31 @@ class TorMessagingService private constructor(private val context: Context) {
         sendMessageToOnion(contact.onionAddress, ctrl, completesUiMessage = false).getOrThrow()
     }
 
+    /** Cancels queued transport frames for a deleted outgoing direct/group item. */
+    suspend fun cancelOutgoingTransfers(uiOrPublicId: String, attachmentPath: String? = null) {
+        val transportIds = HashSet<String>().apply {
+            add(uiOrPublicId)
+            outgoingAttachmentGroupAlias.forEach { (transportId, publicId) ->
+                if (publicId == uiOrPublicId) add(transportId)
+            }
+        }
+        val paths = messageQueue.cancelUiMessages(
+            transportIds,
+            setOfNotNull(attachmentPath?.takeIf { it.isNotBlank() })
+        )
+        (paths + listOfNotNull(attachmentPath)).forEach { attachmentTransfer.closeOutgoingReadHandle(it) }
+        transportIds.forEach {
+            outgoingAttachmentMeta.remove(it)
+            outgoingAttachmentGroupAlias.remove(it)
+            deliveryRoutes.remove(it)
+        }
+        wakeQueueDispatcher()
+    }
+
+    fun abortIncomingGroupAttachment(groupMessageId: String) {
+        runCatching { attachmentTransfer.abortIncomingForGroupMessage(groupMessageId) }
+    }
+
     /** Sender-only 1-to-1 delete for everyone over Tor + local attachment shredding. */
     suspend fun deleteDirectMessageForEveryone(
         contactId: String,
@@ -1271,6 +1450,7 @@ class TorMessagingService private constructor(private val context: Context) {
         val contact = requireNotNull(contactManager.getContact(contactId)) { "Contact not found" }
         val existing = requireNotNull(messageRepository.getMessage(targetMessageId)) { "Message not found" }
         require(existing.isFromMe) { "Only your own messages can be deleted for everyone" }
+        cancelOutgoingTransfers(targetMessageId, existing.attachmentPath)
         TorRichChatCodec.AegisShredder.shredPath(existing.attachmentPath)
         messageRepository.clearAttachmentAndUpdateText(targetMessageId, TorRichChatCodec.DELETED_DIRECT_MESSAGE_TEXT)
         synchronized(directRichLock) {
@@ -1436,7 +1616,7 @@ class TorMessagingService private constructor(private val context: Context) {
         // A delivery worker streaming to this peer owns the socket introduction and
         // its traffic already proves liveness; a concurrent ping could slip ahead of
         // CONTACT_EXCHANGE on a fresh socket and get the connection rejected.
-        if (activeRecipientDeliveries.contains(canonical) || activeRecipientDeliveries.contains(onionAddress)) {
+        if (isRecipientDeliveryActive(canonical) || isRecipientDeliveryActive(onionAddress)) {
             return true
         }
         val hasPendingExchange = pendingContactExchanges.contains(canonical) ||
@@ -2302,6 +2482,20 @@ class TorMessagingService private constructor(private val context: Context) {
                             val shouldReconnect = circuitAgeMs >= 35_000L && silenceMs >= 45_000L
                             healPeerCircuit(canonical, reconnectFirst = shouldReconnect)
                         }
+                        val primarySilence = now - circuitManager.getPrimaryLastReceivedAt(canonical)
+                        if (primarySilence >= PRIMARY_KEEPALIVE_SILENCE_MS &&
+                            now - (lastPrimaryKeepaliveAt[canonical] ?: 0L) >= 10_000L
+                        ) {
+                            lastPrimaryKeepaliveAt[canonical] = now
+                            scope.launch {
+                                runCatching {
+                                    circuitManager.sendDataIfConnected(
+                                        canonical,
+                                        encryptFrame(canonical, OnionMessageProtocol.createPingFrame()).encode()
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     // Proactively self-heal visibly open chats if their circuit is absent/silent
@@ -2336,18 +2530,20 @@ class TorMessagingService private constructor(private val context: Context) {
 
     private fun launchRecipientDelivery(
         recipientOnion: String,
+        lane: DeliveryLane,
         preloadedMessages: List<OnionMessageQueue.QueuedMessage>? = null
     ) {
         if (preloadedMessages != null && preloadedMessages.isEmpty()) return
-        if (!activeRecipientDeliveries.add(recipientOnion)) {
+        val key = laneKey(recipientOnion, lane)
+        if (!activeRecipientDeliveries.add(key)) {
             wakeQueueDispatcher()
             return
         }
         scope.launch {
-            val lock = recipientDeliveryLocks.getOrPut(recipientOnion) { Mutex() }
+            val lock = recipientDeliveryLocks.getOrPut(key) { Mutex() }
             try {
                 lock.withLock {
-                    val messages = preloadedMessages ?: messageQueue.getPendingMessages(recipientOnion)
+                    val messages = preloadedMessages ?: fetchLane(recipientOnion, lane)
                     if (messages.isNotEmpty()) {
                         deliverPendingForRecipient(recipientOnion, messages)
                     }
@@ -2355,10 +2551,10 @@ class TorMessagingService private constructor(private val context: Context) {
             } catch (e: Exception) {
                 Log.e(TAG, "Error delivering to ${redactEndpoint(recipientOnion)}: ${e.message}")
             } finally {
-                activeRecipientDeliveries.remove(recipientOnion)
+                activeRecipientDeliveries.remove(key)
                 // If new messages were queued or ACKs opened attachment window
                 // slots while this worker was running, wake the dispatcher.
-                if (messageQueue.getPendingMessages(recipientOnion).isNotEmpty()) {
+                if (fetchLane(recipientOnion, lane).isNotEmpty()) {
                     wakeQueueDispatcher()
                 }
             }
@@ -2366,13 +2562,13 @@ class TorMessagingService private constructor(private val context: Context) {
     }
 
     private fun dispatchRecipientNow(recipientOnion: String) {
-        launchRecipientDelivery(recipientOnion, preloadedMessages = null)
+        launchRecipientDelivery(recipientOnion, DeliveryLane.EXPRESS, preloadedMessages = null)
+        launchRecipientDelivery(recipientOnion, DeliveryLane.BULK, preloadedMessages = null)
     }
 
     /**
-     * Queue delivery loop - dispatches pending outbound messages concurrently per recipient.
-     * Already-connected peers are prioritized and never wait behind an offline peer's
-     * 25-second initial onion dial or mailbox fallback.
+     * Queue delivery loop - dispatches pending outbound messages concurrently per recipient
+     * with independent Express (chat/control) and Bulk (attachment) lanes.
      */
     private fun startQueueDeliveryLoop() {
         queueDeliveryJob?.cancel()
@@ -2383,6 +2579,17 @@ class TorMessagingService private constructor(private val context: Context) {
                 ensureReadLoop(peer)
                 if (circuitManager.hasActiveBulkConnection(peer)) {
                     ensureBulkReadLoop(peer)
+                    val canon = canonicalPeerKey(peer)
+                    circuitManager.getActiveBulkConnectionId(canon)?.let { bulkId ->
+                        val prev = lastSeenBulkConnectionIds.put(canon, bulkId)
+                        if (prev != null && prev != bulkId) {
+                            scope.launch {
+                                if (messageQueue.expediteInFlightAttachmentFrames(canon) > 0) {
+                                    wakeQueueDispatcher()
+                                }
+                            }
+                        }
+                    }
                 }
                 wakeQueueDispatcher()
             }
@@ -2395,7 +2602,9 @@ class TorMessagingService private constructor(private val context: Context) {
                         circuitManager.hasActiveConnection(recipientOnion)
                     }
                     for ((recipientOnion, messages) in sortedRecipients) {
-                        launchRecipientDelivery(recipientOnion, messages)
+                        val (bulk, express) = messages.partition(::isAttachmentTransportFrame)
+                        launchRecipientDelivery(recipientOnion, DeliveryLane.EXPRESS, express)
+                        launchRecipientDelivery(recipientOnion, DeliveryLane.BULK, bulk)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Error in queue delivery loop: ${e.message}")
@@ -2418,15 +2627,16 @@ class TorMessagingService private constructor(private val context: Context) {
         val introducedActive = activeConnId != null &&
             introducedConnectionIds[recipientOnion] == activeConnId &&
             peersIntroducedOnConnection.contains(recipientOnion)
+        val nonBulkMessages = messages.filterNot(::isAttachmentTransportFrame)
         val stuckCandidates = if (introducedActive) {
-            messages.filterNot { queued ->
+            nonBulkMessages.filterNot { queued ->
                 queued.lazyFileSpec == null &&
                     queued.frameData.isNotEmpty() &&
                     OnionMessageProtocol.OnionFrame.decode(queued.frameData)?.frameType ==
                     OnionMessageProtocol.FrameType.CONTACT_EXCHANGE
             }
         } else {
-            messages
+            nonBulkMessages
         }
         val hasStuckSent = stuckCandidates.any {
             it.state == OnionMessageProtocol.DeliveryState.SENT &&
@@ -2498,63 +2708,67 @@ class TorMessagingService private constructor(private val context: Context) {
         // The introduction is tracked per connection id: after any reconnect the
         // new socket must be introduced again, otherwise the remote side drops it
         // as an unidentified inbound connection.
-        val currentConnectionId = circuitManager.getActiveConnectionId(recipientOnion)
-        if (currentConnectionId != null && introducedConnectionIds[recipientOnion] != currentConnectionId) {
-            peersIntroducedOnConnection.remove(recipientOnion)
-        }
-        val queuedExchangeFrame = messages.firstNotNullOfOrNull { queued ->
-            if (queued.lazyFileSpec != null || queued.frameData.isEmpty()) null
-            else OnionMessageProtocol.OnionFrame.decode(queued.frameData)?.takeIf {
-                it.frameType == OnionMessageProtocol.FrameType.CONTACT_EXCHANGE
-            }
-        }
         val hasNormalMessages = messages.any { queued ->
             queued.lazyFileSpec != null ||
                 OnionMessageProtocol.OnionFrame.decode(queued.frameData)?.frameType !=
                 OnionMessageProtocol.FrameType.CONTACT_EXCHANGE
         }
-        val introducedOnThisConnection = peersIntroducedOnConnection.add(recipientOnion)
-        var introductionReady = !introducedOnThisConnection
-        if (introducedOnThisConnection) {
-            try {
-                val myInfo = contactManager.getMyContactInfo()
-                // Guard: don't send CONTACT_EXCHANGE with empty onion address.
-                // If our hidden service hasn't published yet, record pending intro
-                // and let the next queue cycle (or HS readiness observer) retry.
-                if (myInfo.onionAddress.isBlank() || myInfo.requiresRendezvous()) {
-                    Log.w(TAG, "⏳ Skipping auto CONTACT_EXCHANGE — our hidden service is not published yet")
-                    pendingContactExchanges.add(recipientOnion)
-                    peersIntroducedOnConnection.remove(recipientOnion) // allow retry next cycle
-                } else {
-                    val seqManager = getSequenceManager(recipientOnion)
-                    val baseIntroFrame = OnionMessageProtocol.createContactExchangeFrame(
-                        myOnionAddress = myInfo.onionAddress,
-                        myNickname = myInfo.nickname,
-                        myPublicKey = myInfo.publicKey,
-                        myAvatarId = myInfo.avatarId,
-                        sequence = seqManager.nextOutbound()
-                    )
-                    val introFrame = if (queuedExchangeFrame != null) {
-                        baseIntroFrame.copy(messageId = queuedExchangeFrame.messageId)
-                    } else {
-                        baseIntroFrame
-                    }
-                    introductionReady = circuitManager.sendData(recipientOnion, introFrame.encode())
-                    if (introductionReady) {
-                        currentConnectionId?.let { introducedConnectionIds[recipientOnion] = it }
-                        Log.i(TAG, "📤 Auto-sent CONTACT_EXCHANGE on new outbound connection to ${redactEndpoint(recipientOnion)}")
-                        scope.launch {
-                            delay(1500)
-                            sendMailboxExchange(recipientOnion)
-                        }
-                    } else {
-                        peersIntroducedOnConnection.remove(recipientOnion)
-                        Log.w(TAG, "CONTACT_EXCHANGE write failed for ${redactEndpoint(recipientOnion)}")
-                    }
+        var introducedOnThisConnection = false
+        var introductionReady = true
+        recipientIntroLocks.getOrPut(recipientOnion) { Mutex() }.withLock {
+            val currentConnectionId = circuitManager.getActiveConnectionId(recipientOnion)
+            if (currentConnectionId != null && introducedConnectionIds[recipientOnion] != currentConnectionId) {
+                peersIntroducedOnConnection.remove(recipientOnion)
+            }
+            val queuedExchangeFrame = messages.firstNotNullOfOrNull { queued ->
+                if (queued.lazyFileSpec != null || queued.frameData.isEmpty()) null
+                else OnionMessageProtocol.OnionFrame.decode(queued.frameData)?.takeIf {
+                    it.frameType == OnionMessageProtocol.FrameType.CONTACT_EXCHANGE
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to send intro CONTACT_EXCHANGE: ${e.message}")
-                peersIntroducedOnConnection.remove(recipientOnion) // allow retry on failure
+            }
+            introducedOnThisConnection = peersIntroducedOnConnection.add(recipientOnion)
+            introductionReady = !introducedOnThisConnection
+            if (introducedOnThisConnection) {
+                try {
+                    val myInfo = contactManager.getMyContactInfo()
+                    // Guard: don't send CONTACT_EXCHANGE with empty onion address.
+                    // If our hidden service hasn't published yet, record pending intro
+                    // and let the next queue cycle (or HS readiness observer) retry.
+                    if (myInfo.onionAddress.isBlank() || myInfo.requiresRendezvous()) {
+                        Log.w(TAG, "⏳ Skipping auto CONTACT_EXCHANGE — our hidden service is not published yet")
+                        pendingContactExchanges.add(recipientOnion)
+                        peersIntroducedOnConnection.remove(recipientOnion) // allow retry next cycle
+                    } else {
+                        val seqManager = getSequenceManager(recipientOnion)
+                        val baseIntroFrame = OnionMessageProtocol.createContactExchangeFrame(
+                            myOnionAddress = myInfo.onionAddress,
+                            myNickname = myInfo.nickname,
+                            myPublicKey = myInfo.publicKey,
+                            myAvatarId = myInfo.avatarId,
+                            sequence = seqManager.nextOutbound()
+                        )
+                        val introFrame = if (queuedExchangeFrame != null) {
+                            baseIntroFrame.copy(messageId = queuedExchangeFrame.messageId)
+                        } else {
+                            baseIntroFrame
+                        }
+                        introductionReady = circuitManager.sendData(recipientOnion, introFrame.encode())
+                        if (introductionReady) {
+                            currentConnectionId?.let { introducedConnectionIds[recipientOnion] = it }
+                            Log.i(TAG, "📤 Auto-sent CONTACT_EXCHANGE on new outbound connection to ${redactEndpoint(recipientOnion)}")
+                            scope.launch {
+                                delay(1500)
+                                sendMailboxExchange(recipientOnion)
+                            }
+                        } else {
+                            peersIntroducedOnConnection.remove(recipientOnion)
+                            Log.w(TAG, "CONTACT_EXCHANGE write failed for ${redactEndpoint(recipientOnion)}")
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to send intro CONTACT_EXCHANGE: ${e.message}")
+                    peersIntroducedOnConnection.remove(recipientOnion) // allow retry on failure
+                }
             }
         }
 
@@ -2578,7 +2792,11 @@ class TorMessagingService private constructor(private val context: Context) {
                     idx++
                     continue
                 }
-                val maxSlice = if (isCallActive) 8 else OnionMessageQueue.ATTACHMENT_DISPATCH_SLICE
+                val maxSlice = when {
+                    isCallActive -> 8
+                    !circuitManager.hasActiveBulkConnection(recipientOnion) -> 16
+                    else -> OnionMessageQueue.ATTACHMENT_DISPATCH_SLICE
+                }
                 val slice = ArrayList<OnionMessageQueue.QueuedMessage>(maxSlice)
                 while (idx < messages.size && slice.size < maxSlice) {
                     val m = messages[idx]
@@ -2620,7 +2838,7 @@ class TorMessagingService private constructor(private val context: Context) {
                                 )
                             }
                         }
-                        if (!isCallActive && messageQueue.getPendingMessages(recipientOnion).isNotEmpty()) {
+                        if (!isCallActive && messageQueue.getPendingBulkMessages(recipientOnion).isNotEmpty()) {
                             wakeQueueDispatcher()
                         }
                         Log.i(TAG, "⚡ Delivered bulk burst (${slice.size} frames) to ${redactEndpoint(recipientOnion)}")
@@ -2742,6 +2960,7 @@ class TorMessagingService private constructor(private val context: Context) {
     }
 
     private val peerInboundLocks = ConcurrentHashMap<String, Mutex>()
+    private val peerBulkInboundLocks = ConcurrentHashMap<String, Mutex>()
     private val directTransportKeyCache = ConcurrentHashMap<String, ByteArray>()
     @Volatile private var cachedLocalStaticKeyPair: Pair<ByteArray, ByteArray>? = null
     
@@ -2836,7 +3055,11 @@ class TorMessagingService private constructor(private val context: Context) {
             }
         }
         val lockKey = canonicalPeerKey(senderOnion)
-        val peerLock = peerInboundLocks.getOrPut(lockKey) { Mutex() }
+        val isBulkInbound = data.size >= OnionMessageProtocol.HEADER_SIZE &&
+            (data[33] == OnionMessageProtocol.FrameType.FILE_CHUNK.code ||
+                data[33] == OnionMessageProtocol.FrameType.FILE_PARITY.code)
+        val peerLock = (if (isBulkInbound) peerBulkInboundLocks else peerInboundLocks)
+            .getOrPut(lockKey) { Mutex() }
         return peerLock.withLock {
             handleIncomingDataLocked(senderOnion, data, isAlreadyDecrypted, allowOfflineTimestamp)
         }
@@ -2935,7 +3158,13 @@ class TorMessagingService private constructor(private val context: Context) {
                             ?.let { contactManager.getContactByPublicKey(it)?.onionAddress }
                         else -> null
                     } ?: senderOnion
-                    sendMessageAck(ackRecipient, frame.messageId)
+                    if (frame.frameType == OnionMessageProtocol.FrameType.FILE_CHUNK ||
+                        frame.frameType == OnionMessageProtocol.FrameType.FILE_PARITY
+                    ) {
+                        enqueueCoalescedChunkAck(ackRecipient, frame.messageId)
+                    } else {
+                        sendMessageAck(ackRecipient, frame.messageId)
+                    }
                 }
                 return true
             }
@@ -3120,6 +3349,7 @@ class TorMessagingService private constructor(private val context: Context) {
             contactManager.updateLastSeen(currentContact.id)
             registerContactMailboxForPolling(currentContact)
             markPeerResponsive(canonicalExchangeOnion)
+            maybeSyncProfileToPeer(canonicalExchangeOnion, forceIfChanged = true)
             sendMessageAck(canonicalExchangeOnion, frame.messageId)
             listOf(canonicalExchangeOnion, senderOnion).distinct().forEach { endpoint ->
                 messageQueue.getPendingMessages(endpoint)
@@ -3234,6 +3464,20 @@ class TorMessagingService private constructor(private val context: Context) {
                     }
                     TorGroupMessaging.InboundResult.NOT_GROUP -> Unit
                 }
+                val profSync = TorRichChatCodec.parseProfileSync(chatMessage.text)
+                if (profSync != null) {
+                    contactManager.updateContactProfilePhoto(
+                        contactId = contact.id,
+                        avatarBytes = profSync.avatarBytes,
+                        avatarHash = profSync.avatarHash,
+                        avatarStyle = profSync.avatarStyle,
+                        nickname = profSync.nickname
+                    )
+                    updateChainHead(effectiveSenderOnion, envelope.chainHash())
+                    syncEngine.markAsReceived(messageId.toString())
+                    sendMessageAck(effectiveSenderOnion, messageId)
+                    return true
+                }
                 val ctrl = TorRichChatCodec.parseDirectControl(chatMessage.text)
                 if (ctrl != null) {
                     handleDirectControlEvent(contact, ctrl)
@@ -3324,6 +3568,7 @@ class TorMessagingService private constructor(private val context: Context) {
                 if (target.isFromMe || target.contactId != contact.id) return
                 TorRichChatCodec.AegisShredder.shredPath(target.attachmentPath)
                 messageRepository.clearAttachmentAndUpdateText(target.id, TorRichChatCodec.DELETED_DIRECT_MESSAGE_TEXT)
+                runCatching { attachmentTransfer.abortIncomingForMessage(UUID.fromString(target.id)) }
                 synchronized(directRichLock) {
                     directRichPrefs.edit().putBoolean("deleted:${target.id}", true).apply()
                 }
@@ -3539,6 +3784,10 @@ class TorMessagingService private constructor(private val context: Context) {
             deduplicator.forget(frame.messageId)
             return false
         }
+        if (isSilentProfileAvatar(meta.fileName)) {
+            sendMessageAck(senderOnion, frame.messageId)
+            return true
+        }
         val previewBytes = meta.previewBytes
         val kind = when {
             meta.mimeType.startsWith("audio/") -> "voice"
@@ -3623,7 +3872,7 @@ class TorMessagingService private constructor(private val context: Context) {
             return false
         }
         if (result is TorAttachmentTransfer.ChunkResult.AlreadyCompleted) {
-            sendMessageAck(senderOnion, frame.messageId)
+            enqueueCoalescedChunkAck(senderOnion, frame.messageId)
             return true
         }
         val completed = (result as TorAttachmentTransfer.ChunkResult.Accepted).completed
@@ -3649,7 +3898,7 @@ class TorMessagingService private constructor(private val context: Context) {
             return false
         }
         if (result is TorAttachmentTransfer.ChunkResult.AlreadyCompleted) {
-            sendMessageAck(senderOnion, frame.messageId)
+            enqueueCoalescedChunkAck(senderOnion, frame.messageId)
             return true
         }
         val completed = (result as TorAttachmentTransfer.ChunkResult.Accepted).completed
@@ -3665,6 +3914,14 @@ class TorMessagingService private constructor(private val context: Context) {
         frame: OnionMessageProtocol.OnionFrame,
         completed: TorAttachmentTransfer.CompletedAttachment
     ): Boolean {
+        if (completed.groupId == null && completed.messageId.toString() in _directDeletedIdsFlow.value) {
+            runCatching { java.io.File(completed.path).delete() }
+            attachmentTransfer.deletePreview(completed.transferId)
+            attachmentTransfer.completeIncoming(senderOnion, completed.transferId)
+            flushCoalescedChunkAcks(senderOnion)
+            sendMessageAck(senderOnion, frame.messageId)
+            return true
+        }
         val contact = completed.senderPublicKey
             .takeIf { it.isNotBlank() }
             ?.let { contactManager.getContactByPublicKey(it) }
@@ -3672,6 +3929,18 @@ class TorMessagingService private constructor(private val context: Context) {
         if (contact == null) {
             deduplicator.forget(frame.messageId)
             return false
+        }
+        if (isSilentProfileAvatar(completed.fileName)) {
+            contactManager.acceptIncomingHdProfilePhoto(contact.id, completed.path, completed.fileName)
+            previewShownTransfers.remove(completed.transferId.toString())
+            attachmentTransfer.deletePreview(completed.transferId)
+            attachmentTransfer.completeIncoming(senderOnion, completed.transferId)
+            flushCoalescedChunkAcks(senderOnion)
+            sendMessageAck(senderOnion, frame.messageId)
+            deferredFinalChunkIds.remove(completed.transferId.toString())
+                ?.takeIf { it != frame.messageId }
+                ?.let { sendMessageAck(senderOnion, it) }
+            return true
         }
         if (completed.groupId != null && completed.groupMessageId != null) {
             val accepted = groupMessaging.handleIncomingAttachment(
@@ -3779,9 +4048,15 @@ class TorMessagingService private constructor(private val context: Context) {
 
     private suspend fun handleAck(frame: OnionMessageProtocol.OnionFrame) {
         val ackedId = OnionMessageProtocol.getAckedMessageId(frame) ?: return
+        val ackedKey = ackedId.toString()
+        val queuedMessage = messageQueue.getQueuedMessage(ackedKey)
+        if (queuedMessage != null && !queuedMessage.completesUiMessage && queuedMessage.lazyFileSpec != null) {
+            enqueueSenderChunkAck(ackedKey)
+            return
+        }
         Log.d(TAG, "✅ ACK received for message $ackedId")
         try {
-            groupMessaging.onTransportAck(ackedId.toString())
+            groupMessaging.onTransportAck(ackedKey)
         } catch (e: Exception) {
             Log.w(TAG, "Group delivery tracking failed: ${e.message}")
         }
@@ -3789,9 +4064,8 @@ class TorMessagingService private constructor(private val context: Context) {
         // Preserve the queue record long enough to map the transport ACK back to
         // its visible chat item. Photo metadata and intermediate chunks must not
         // mark the photo delivered; only its final chunk is allowed to do that.
-        val queuedMessage = messageQueue.getQueuedMessage(ackedId.toString())
-        messageQueue.markDelivered(ackedId.toString())
-        syncEngine.markMessageDelivered(ackedId.toString())
+        messageQueue.markDelivered(ackedKey)
+        syncEngine.markMessageDelivered(ackedKey)
         wakeQueueDispatcher()
 
         if (queuedMessage != null) {
@@ -3895,6 +4169,7 @@ class TorMessagingService private constructor(private val context: Context) {
             contactManager.getContactByOnion(canonical)?.let { contact ->
                 messageListener?.onPeerOnline(contact)
             }
+            maybeSyncProfileToPeer(canonical)
             scope.launch {
                 runCatching { groupMessaging.onPeerOnline(canonical) }
             }

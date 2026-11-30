@@ -74,6 +74,12 @@ class OnionMessageQueue private constructor(private val context: Context) {
         // still letting small control, chat, and call frames interleave cleanly.
         const val ATTACHMENT_WINDOW_SIZE = 384
         const val ATTACHMENT_DISPATCH_SLICE = 96
+        const val INITIAL_ATTACHMENT_CWND = 96
+        const val MIN_ATTACHMENT_CWND = 32
+        const val INITIAL_BULK_RTO_MS = 20_000L
+        const val MIN_BULK_RTO_MS = 10_000L
+        const val MAX_BULK_RTO_MS = 120_000L
+        private const val LARGE_QUEUE_SAVE_DEBOUNCE_MS = 2_000L
         private const val COMPACT_DELIVERED_THRESHOLD = 128
         
         // Cleanup
@@ -149,6 +155,51 @@ class OnionMessageQueue private constructor(private val context: Context) {
     private val _outgoingAttachmentProgressFlow = MutableStateFlow<Map<String, OutgoingAttachmentStats>>(emptyMap())
     val outgoingAttachmentProgressFlow: StateFlow<Map<String, OutgoingAttachmentStats>> =
         _outgoingAttachmentProgressFlow.asStateFlow()
+
+    private class FlowControl {
+        var srttMs = 0L
+        var rttvarMs = 0L
+        var cwnd = INITIAL_ATTACHMENT_CWND
+        var cwndAccumulator = 0
+        var lastLossAt = 0L
+        fun rtoMs(): Long = if (srttMs <= 0L) INITIAL_BULK_RTO_MS
+        else (srttMs + 4 * rttvarMs).coerceIn(MIN_BULK_RTO_MS, MAX_BULK_RTO_MS)
+    }
+
+    private val flowControl = ConcurrentHashMap<String, FlowControl>()
+
+    private fun flowFor(recipient: String) = flowControl.getOrPut(recipient) { FlowControl() }
+
+    private fun isBulkChunkFrame(m: QueuedMessage): Boolean {
+        val t = frameType(m)
+        return t == OnionMessageProtocol.FrameType.FILE_CHUNK || t == OnionMessageProtocol.FrameType.FILE_PARITY
+    }
+
+    private fun onBulkChunkAcked(recipient: String, rttSampleMs: Long?) {
+        val fc = flowFor(recipient)
+        if (rttSampleMs != null && rttSampleMs > 0) {
+            if (fc.srttMs <= 0L) {
+                fc.srttMs = rttSampleMs
+                fc.rttvarMs = rttSampleMs / 2
+            } else {
+                fc.rttvarMs = (3 * fc.rttvarMs + kotlin.math.abs(fc.srttMs - rttSampleMs)) / 4
+                fc.srttMs = (7 * fc.srttMs + rttSampleMs) / 8
+            }
+        }
+        fc.cwndAccumulator += 32
+        while (fc.cwndAccumulator >= fc.cwnd && fc.cwnd < ATTACHMENT_WINDOW_SIZE) {
+            fc.cwndAccumulator -= fc.cwnd
+            fc.cwnd += 1
+        }
+        if (fc.cwnd >= ATTACHMENT_WINDOW_SIZE) fc.cwndAccumulator = 0
+    }
+
+    private fun bulkRetryDelay(message: QueuedMessage): Long {
+        val rto = flowFor(message.recipientOnion).rtoMs()
+        return min((rto * ACK_RETRY_GROWTH.pow(message.retryCount.coerceIn(0, 6).toDouble())).toLong(), MAX_BULK_RTO_MS)
+    }
+
+    suspend fun currentAttachmentWindow(recipientOnion: String): Int = mutex.withLock { flowFor(recipientOnion).cwnd }
     
     // Delivery status tracking
     private val deliveryStatus = ConcurrentHashMap<String, DeliveryInfo>()
@@ -534,9 +585,16 @@ class OnionMessageQueue private constructor(private val context: Context) {
      * Mark a message as delivered (ACK received)
      */
     suspend fun markDelivered(messageId: String) = mutex.withLock {
+        val now = System.currentTimeMillis()
         val msg = findMessage(messageId)
+        if (msg != null && isBulkChunkFrame(msg) && msg.state == OnionMessageProtocol.DeliveryState.SENT) {
+            onBulkChunkAcked(
+                msg.recipientOnion,
+                if (msg.retryCount == 0 && msg.lastAttemptAt > 0L) now - msg.lastAttemptAt else null
+            )
+        }
         updateMessageState(messageId, OnionMessageProtocol.DeliveryState.DELIVERED)
-        deliveryStatus[messageId]?.deliveredAt = System.currentTimeMillis()
+        deliveryStatus[messageId]?.deliveredAt = now
         if (msg != null) {
             outgoingTrackers[msg.uiMessageId]?.let { tracker ->
                 if (tracker.ackedIds.add(messageId)) {
@@ -564,6 +622,12 @@ class OnionMessageQueue private constructor(private val context: Context) {
         var trackerChanged = false
         for (messageId in messageIds) {
             val msg = findMessage(messageId)
+            if (msg != null && isBulkChunkFrame(msg) && msg.state == OnionMessageProtocol.DeliveryState.SENT) {
+                onBulkChunkAcked(
+                    msg.recipientOnion,
+                    if (msg.retryCount == 0 && msg.lastAttemptAt > 0L) now - msg.lastAttemptAt else null
+                )
+            }
             updateMessageState(messageId, OnionMessageProtocol.DeliveryState.DELIVERED)
             deliveryStatus[messageId]?.deliveredAt = now
             if (msg != null) {
@@ -624,6 +688,7 @@ class OnionMessageQueue private constructor(private val context: Context) {
                 ) {
                     iter.remove()
                     messageById.remove(item.id)
+                    deliveryStatus.remove(item.id)
                 }
             }
         }
@@ -639,9 +704,13 @@ class OnionMessageQueue private constructor(private val context: Context) {
                 if (item.uiMessageId == uiMessageId) {
                     iter.remove()
                     messageById.remove(item.id)
-                    deliveryStatus[item.id]?.apply {
-                        state = OnionMessageProtocol.DeliveryState.DELIVERED
-                        deliveredAt = System.currentTimeMillis()
+                    if (item.completesUiMessage) {
+                        deliveryStatus[item.id]?.apply {
+                            state = OnionMessageProtocol.DeliveryState.DELIVERED
+                            deliveredAt = System.currentTimeMillis()
+                        }
+                    } else {
+                        deliveryStatus.remove(item.id)
                     }
                     removed = true
                 }
@@ -714,6 +783,66 @@ class OnionMessageQueue private constructor(private val context: Context) {
         queues.mapValues { (_, messages) ->
             buildDispatchBatch(messages, now)
         }.filterValues { it.isNotEmpty() }
+    }
+
+    suspend fun getPendingExpressMessages(recipientOnion: String): List<QueuedMessage> = mutex.withLock {
+        val messages = queues[recipientOnion] ?: return@withLock emptyList()
+        val now = System.currentTimeMillis()
+        messages.asSequence()
+            .filter { isDueForDelivery(it, now) && !isAttachmentFrame(it) }
+            .sortedWith(compareBy<QueuedMessage> { dispatchPriority(it) }.thenBy { it.createdAt })
+            .toList()
+    }
+
+    suspend fun getPendingBulkMessages(recipientOnion: String): List<QueuedMessage> = mutex.withLock {
+        val messages = queues[recipientOnion] ?: return@withLock emptyList()
+        nextAttachmentWindow(messages, System.currentTimeMillis()).take(ATTACHMENT_DISPATCH_SLICE)
+    }
+
+    /** Removes every queued transport frame for deleted/cancelled chat items. Returns lazy source paths to close. */
+    suspend fun cancelUiMessages(uiMessageIds: Set<String>, sourcePaths: Set<String> = emptySet()): Set<String> = mutex.withLock {
+        if (uiMessageIds.isEmpty() && sourcePaths.isEmpty()) return@withLock emptySet()
+        val closedPaths = HashSet<String>()
+        var removed = 0
+        for (queue in queues.values) {
+            val iter = queue.iterator()
+            while (iter.hasNext()) {
+                val item = iter.next()
+                val path = item.lazyFileSpec?.sourcePath
+                if (item.uiMessageId in uiMessageIds || (path != null && path in sourcePaths)) {
+                    iter.remove()
+                    messageById.remove(item.id)
+                    deliveryStatus.remove(item.id)
+                    path?.let(closedPaths::add)
+                    removed++
+                }
+            }
+        }
+        queues.entries.removeIf { it.value.isEmpty() }
+        var trackersChanged = false
+        uiMessageIds.forEach { if (outgoingTrackers.remove(it) != null) trackersChanged = true }
+        if (trackersChanged) publishOutgoingProgress()
+        if (removed > 0) {
+            saveToDisk()
+            Log.i(TAG, "🗑️ Cancelled $removed queued transport frames")
+        }
+        closedPaths
+    }
+
+    /** After a bulk circuit is replaced, retransmit frames that were in flight on the dead socket immediately. */
+    suspend fun expediteInFlightAttachmentFrames(canonicalRecipient: String): Int = mutex.withLock {
+        var n = 0
+        queues.forEach { (key, list) ->
+            val canon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(key).ifBlank { key }
+            if (canon != canonicalRecipient && key != canonicalRecipient) return@forEach
+            list.forEach { m ->
+                if (m.state == OnionMessageProtocol.DeliveryState.SENT && !m.mailboxStored && isBulkChunkFrame(m)) {
+                    m.lastAttemptAt = 0L
+                    n++
+                }
+            }
+        }
+        n
     }
 
     private fun buildDispatchBatch(messages: List<QueuedMessage>, now: Long): List<QueuedMessage> {
@@ -868,17 +997,26 @@ class OnionMessageQueue private constructor(private val context: Context) {
         currentTransfer: List<QueuedMessage>,
         now: Long
     ): List<QueuedMessage> {
+        val recipient = currentTransfer.firstOrNull()?.recipientOnion ?: return emptyList()
+        val fc = flowFor(recipient)
         val retryFrames = currentTransfer.filter {
             !it.mailboxStored &&
                 it.state == OnionMessageProtocol.DeliveryState.SENT &&
                 isDueForDelivery(it, now)
         }
-        if (retryFrames.isNotEmpty()) return retryFrames.take(ATTACHMENT_WINDOW_SIZE)
+        if (retryFrames.isNotEmpty()) {
+            if (now - fc.lastLossAt > maxOf(fc.srttMs, 5_000L)) {
+                fc.cwnd = maxOf(MIN_ATTACHMENT_CWND, fc.cwnd / 2)
+                fc.cwndAccumulator = 0
+                fc.lastLossAt = now
+            }
+            return retryFrames.take(fc.cwnd)
+        }
 
         val inFlight = currentTransfer.count {
             !it.mailboxStored && it.state == OnionMessageProtocol.DeliveryState.SENT
         }
-        val slots = ATTACHMENT_WINDOW_SIZE - inFlight
+        val slots = fc.cwnd - inFlight
         if (slots <= 0) return emptyList()
 
         return currentTransfer
@@ -923,15 +1061,13 @@ class OnionMessageQueue private constructor(private val context: Context) {
         if (isExpired(message, now)) return false
         return when (message.state) {
             OnionMessageProtocol.DeliveryState.PENDING -> message.nextRetryAt <= now
-            OnionMessageProtocol.DeliveryState.SENT -> {
+            OnionMessageProtocol.DeliveryState.SENT -> when {
                 // Older persisted queues can contain SENT frames without an
                 // attempt timestamp. Treat those as due instead of leaving a
                 // message permanently stuck on a single tick.
-                val type = frameType(message)
-                val isBulkChunk = type == OnionMessageProtocol.FrameType.FILE_CHUNK ||
-                    type == OnionMessageProtocol.FrameType.FILE_PARITY
-                message.lastAttemptAt <= 0L ||
-                    now - message.lastAttemptAt >= ackRetryDelay(message.retryCount, isBulkChunk)
+                message.lastAttemptAt <= 0L -> true
+                isBulkChunkFrame(message) -> now - message.lastAttemptAt >= bulkRetryDelay(message)
+                else -> now - message.lastAttemptAt >= ackRetryDelay(message.retryCount)
             }
             else -> false
         }
@@ -1150,6 +1286,14 @@ class OnionMessageQueue private constructor(private val context: Context) {
                     saveToDisk()
                 }
             }
+            queues.values.forEach { list ->
+                list.forEach { msg ->
+                    if (msg.state == OnionMessageProtocol.DeliveryState.SENDING) {
+                        msg.state = OnionMessageProtocol.DeliveryState.SENT
+                        msg.lastAttemptAt = 0L
+                    }
+                }
+            }
             rebuildTrackersFromQueuesLocked()
             Log.d(TAG, "Loaded ${queues.values.sumOf { it.size }} queued messages")
         } catch (e: Exception) {
@@ -1190,8 +1334,9 @@ class OnionMessageQueue private constructor(private val context: Context) {
      */
     private fun saveToDisk() {
         if (!saveRequested.compareAndSet(false, true)) return
+        val debounceMs = if (deliveryStatus.size > 2_000) LARGE_QUEUE_SAVE_DEBOUNCE_MS else SAVE_DEBOUNCE_MS
         scope.launch {
-            delay(SAVE_DEBOUNCE_MS)
+            delay(debounceMs)
             saveRequested.set(false)
             persistSnapshot()
         }
@@ -1200,14 +1345,25 @@ class OnionMessageQueue private constructor(private val context: Context) {
     private suspend fun persistSnapshot() {
         persistMutex.withLock {
             try {
-                // Snapshot under the queue lock so concurrent mutations cannot
-                // produce a torn view; encrypt and commit outside it so delivery
-                // never waits on disk or AES-GCM encryption.
-                val snapshotJson = mutex.withLock {
-                    val queueData = queues.mapValues { (_, messages) ->
-                        messages.map { it.toSerializable() }
-                    }
-                    gson.toJson(EncryptedQueuePayload(queueData, deliveryStatus.toMap()))
+                // Take only a shallow copy under the queue lock so concurrent delivery/ACKs
+                // never block on multi-megabyte JSON serialization or AES-GCM encryption.
+                val (queuesCopy, statusCopy) = mutex.withLock {
+                    val q = HashMap<String, List<QueuedMessage>>(queues.size)
+                    queues.forEach { (k, list) -> q[k] = ArrayList(list) }
+                    q to HashMap(deliveryStatus)
+                }
+                val snapshotJson = withContext(Dispatchers.Default) {
+                    val queueData = queuesCopy.mapValues { (_, messages) ->
+                        messages.asSequence()
+                            .filterNot {
+                                it.state == OnionMessageProtocol.DeliveryState.DELIVERED &&
+                                    !it.completesUiMessage &&
+                                    isAttachmentFrame(it)
+                            }
+                            .map { it.toSerializable() }
+                            .toList()
+                    }.filterValues { it.isNotEmpty() }
+                    gson.toJson(EncryptedQueuePayload(queueData, statusCopy))
                 }
                 withContext(Dispatchers.IO) {
                     writeEncryptedSnapshotFile(File(context.filesDir, ENCRYPTED_SNAPSHOT_FILE), snapshotJson)

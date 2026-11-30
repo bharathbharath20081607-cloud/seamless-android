@@ -536,6 +536,9 @@ class TorCircuitManager private constructor(private val context: Context) {
         return activeConnection(canonicalizePeerKey(onionAddress))?.connectedAt ?: 0L
     }
 
+    fun getPrimaryLastReceivedAt(onionAddress: String): Long =
+        activeConnection(canonicalizePeerKey(onionAddress))?.lastReceivedAt ?: 0L
+
     /**
      * A non-blocking liveness check for receipt delivery. Never start a fresh
      * 60-second onion dial solely to acknowledge a mailbox item.

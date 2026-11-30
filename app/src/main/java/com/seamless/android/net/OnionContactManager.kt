@@ -3,7 +3,10 @@ package com.seamless.android.net
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import com.seamless.android.profile.ProfileManager
 import com.google.gson.Gson
@@ -12,11 +15,14 @@ import com.seamless.android.crypto.EncryptionService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.min
 
 /**
  * Manages Onion contacts for zero-server P2P messaging.
@@ -28,6 +34,7 @@ class OnionContactManager private constructor(private val context: Context) {
         private const val KEY_CONTACTS = "contacts"
         private const val SEAMLESS_URI_SCHEME = "seamless://"
         private const val UNRESOLVED_ONION = "not-available.onion:18888"
+        const val HD_PROFILE_AVATAR_PREFIX = "__seamless_hd_avatar_v1__:"
 
         @Volatile
         private var instance: OnionContactManager? = null
@@ -46,6 +53,9 @@ class OnionContactManager private constructor(private val context: Context) {
     private val prefs: SharedPreferences by lazy {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
+    private val contactAvatarDir by lazy { File(context.filesDir, "tor_contact_avatars").apply { mkdirs() } }
+    @Volatile private var cachedMyAvatarKey: String? = null
+    @Volatile private var cachedMyAvatarSync: Pair<String, ByteArray?> = "none" to null
 
     init {
         loadContacts()
@@ -65,7 +75,8 @@ class OnionContactManager private constructor(private val context: Context) {
         val lastSeenOnline: Long = 0L,
         val ephemeralRendezvousId: String? = null,
         val trustState: TorContactTrustState? = TorContactTrustState.UNVERIFIED,
-        val verifiedAt: Long = 0L
+        val verifiedAt: Long = 0L,
+        val avatarPath: String? = null
     ) {
         fun requiresRendezvous(): Boolean {
             val canonicalOnion = canonicalizeOnionEndpoint(onionAddress)
@@ -298,10 +309,12 @@ class OnionContactManager private constructor(private val context: Context) {
             .takeIf { it.isNotBlank() && !it.equals(UNRESOLVED_ONION, ignoreCase = true) }
             .orEmpty()
         val publicKey = getMyPublicKeyHex()
-        val avatarId = ProfileManager.getInstance(context).currentUserProfile.value?.avatarStyle ?: "aurora"
-        val nickname = context.getSharedPreferences("bitchat_prefs", Context.MODE_PRIVATE)
-            .getString("nickname", null)
-            ?.takeIf { it.isNotBlank() }
+        val userProfile = ProfileManager.getInstance(context).currentUserProfile.value
+        val avatarId = userProfile?.avatarStyle ?: "aurora"
+        val nickname = userProfile?.displayName?.trim()?.takeIf { it.isNotBlank() }
+            ?: context.getSharedPreferences("bitchat_prefs", Context.MODE_PRIVATE)
+                .getString("nickname", null)
+                ?.takeIf { it.isNotBlank() }
             ?: "anon-${publicKey.take(6).ifBlank { "tor" }}"
         val effectiveMailbox = (mailboxOnion ?: getMyMailboxOnion())
             ?.let { OnionContact.canonicalizeOnionEndpoint(it) }
@@ -316,8 +329,289 @@ class OnionContactManager private constructor(private val context: Context) {
             needsRendezvous = onion.isBlank(),
             mailboxOnion = effectiveMailbox,
             trustState = TorContactTrustState.VERIFIED,
-            verifiedAt = System.currentTimeMillis()
+            verifiedAt = System.currentTimeMillis(),
+            avatarPath = resolveMyProfileAvatarFile()
         )
+    }
+
+    fun resolveMyProfileAvatarFile(): String? {
+        val raw = ProfileManager.getInstance(context).currentUserProfile.value?.avatarUri
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        val fileCandidate = when {
+            raw.startsWith("file://", ignoreCase = true) -> Uri.parse(raw).path?.let(::File)
+            raw.startsWith("/") -> File(raw)
+            else -> null
+        }
+        if (fileCandidate != null && fileCandidate.exists() && fileCandidate.isFile) {
+            return fileCandidate.absolutePath
+        }
+        if (raw.startsWith("content://", ignoreCase = true)) {
+            val cached = File(contactAvatarDir, "me_cached.webp")
+            val (_, bytes) = prepareMyCompactAvatarForSync()
+            if (bytes != null && bytes.isNotEmpty() && !cached.exists()) {
+                runCatching { cached.writeBytes(bytes) }
+            }
+            if (cached.exists() && cached.isFile) return cached.absolutePath
+            return raw
+        }
+        return null
+    }
+
+    fun prepareMyCompactAvatarForSync(): Pair<String, ByteArray?> {
+        val profile = ProfileManager.getInstance(context).currentUserProfile.value
+        val uriStr = profile?.avatarUri?.trim()?.takeIf { it.isNotBlank() } ?: run {
+            cachedMyAvatarKey = null
+            cachedMyAvatarSync = "none" to null
+            return cachedMyAvatarSync
+        }
+        val cacheKey = "$uriStr|${profile.updatedAt}"
+        if (cachedMyAvatarKey == cacheKey) {
+            return cachedMyAvatarSync
+        }
+        val computed = runCatching {
+            val rawBmp = decodeAvatarBitmapBounded(uriStr, maxDimension = 320) ?: return@runCatching ("none" to null)
+            val side = min(rawBmp.width, rawBmp.height).coerceAtLeast(1)
+            val x = ((rawBmp.width - side) / 2).coerceAtLeast(0)
+            val y = ((rawBmp.height - side) / 2).coerceAtLeast(0)
+            val square = if (rawBmp.width != side || rawBmp.height != side) {
+                Bitmap.createBitmap(rawBmp, x, y, side, side)
+            } else {
+                rawBmp
+            }
+            if (square !== rawBmp) rawBmp.recycle()
+
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+            val out = ByteArrayOutputStream()
+            var compressed: ByteArray? = null
+            for (targetPx in intArrayOf(176, 128)) {
+                val scaled = if (square.width != targetPx || square.height != targetPx) {
+                    Bitmap.createScaledBitmap(square, targetPx, targetPx, true)
+                } else {
+                    square
+                }
+                for (q in intArrayOf(72, 58, 44, 32, 22)) {
+                    out.reset()
+                    scaled.compress(format, q, out)
+                    if (out.size() in 1..2_550) {
+                        compressed = out.toByteArray()
+                        break
+                    }
+                }
+                if (scaled !== square) scaled.recycle()
+                if (compressed != null) break
+            }
+            square.recycle()
+
+            val bytes = compressed ?: return@runCatching ("none" to null)
+            val hash16 = MessageDigest.getInstance("SHA-256")
+                .digest(bytes)
+                .joinToString("") { "%02x".format(it) }
+                .take(16)
+            hash16 to bytes
+        }.getOrElse { "none" to null }
+
+        cachedMyAvatarKey = cacheKey
+        cachedMyAvatarSync = computed
+        return computed
+    }
+
+    fun prepareMyHdAvatarFile(avatarToken: String): File? {
+        val cleanToken = avatarToken.trim().lowercase().take(16)
+        if (cleanToken.isBlank() || cleanToken == "none") return null
+        val profile = ProfileManager.getInstance(context).currentUserProfile.value
+        val uriStr = profile?.avatarUri?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val dest = File(contactAvatarDir, "me_hd_${cleanToken}.webp")
+        if (dest.exists() && dest.length() in 1L..48_000L) {
+            return dest
+        }
+        return runCatching {
+            val rawBmp = decodeAvatarBitmapBounded(uriStr, maxDimension = 960) ?: return@runCatching null
+            val side = min(rawBmp.width, rawBmp.height).coerceAtLeast(1)
+            val x = ((rawBmp.width - side) / 2).coerceAtLeast(0)
+            val y = ((rawBmp.height - side) / 2).coerceAtLeast(0)
+            val square = if (rawBmp.width != side || rawBmp.height != side) {
+                Bitmap.createBitmap(rawBmp, x, y, side, side)
+            } else {
+                rawBmp
+            }
+            if (square !== rawBmp) rawBmp.recycle()
+
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+            val out = ByteArrayOutputStream()
+            var compressed: ByteArray? = null
+            for (targetPx in intArrayOf(640, 512)) {
+                val scaled = if (square.width != targetPx || square.height != targetPx) {
+                    Bitmap.createScaledBitmap(square, targetPx, targetPx, true)
+                } else {
+                    square
+                }
+                for (q in intArrayOf(82, 70, 58, 46, 34)) {
+                    out.reset()
+                    scaled.compress(format, q, out)
+                    if (out.size() in 1..48_000) {
+                        compressed = out.toByteArray()
+                        break
+                    }
+                }
+                if (scaled !== square) scaled.recycle()
+                if (compressed != null) break
+            }
+            square.recycle()
+
+            val bytes = compressed ?: return@runCatching null
+            val tmp = File(contactAvatarDir, "me_hd_${cleanToken}.tmp")
+            tmp.writeBytes(bytes)
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            contactAvatarDir.listFiles()
+                ?.filter { it.name.startsWith("me_hd_") && it.name != dest.name }
+                ?.forEach { it.delete() }
+            dest
+        }.getOrNull()
+    }
+
+    private fun decodeAvatarBitmapBounded(uriStr: String, maxDimension: Int): Bitmap? {
+        fun openStream(): java.io.InputStream? = when {
+            uriStr.startsWith("file://", ignoreCase = true) ->
+                Uri.parse(uriStr).path?.let(::File)?.takeIf { it.exists() }?.inputStream()
+            uriStr.startsWith("/") ->
+                File(uriStr).takeIf { it.exists() }?.inputStream()
+            else ->
+                context.contentResolver.openInputStream(Uri.parse(uriStr))
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        openStream()?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxDimension * 2 || bounds.outHeight / sampleSize > maxDimension * 2) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return openStream()?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }
+
+    fun updateContactProfilePhoto(
+        contactId: String,
+        avatarBytes: ByteArray?,
+        avatarHash: String,
+        avatarStyle: String? = null,
+        nickname: String? = null
+    ): Boolean {
+        val existing = contacts[contactId] ?: return false
+        val cleanHash = avatarHash.trim().lowercase()
+        val newPath: String? = if (cleanHash == "none" || avatarBytes == null || avatarBytes.isEmpty()) {
+            existing.avatarPath?.let { runCatching { File(it).delete() } }
+            deletePeerAvatarFiles(contactId)
+            null
+        } else {
+            val shortToken = cleanHash.take(8)
+            val matchingHd = File(contactAvatarDir, "peer_hd_${contactId}_${shortToken}.webp")
+            if (matchingHd.exists() && matchingHd.length() > 0L) {
+                matchingHd.absolutePath
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(avatarBytes, 0, avatarBytes.size, bounds)
+                if (bounds.outWidth !in 1..1024 || bounds.outHeight !in 1..1024) {
+                    return false
+                }
+                val dest = File(contactAvatarDir, "peer_${contactId}_${shortToken}.webp")
+                val tmp = File(contactAvatarDir, "peer_${contactId}.tmp")
+                runCatching {
+                    tmp.writeBytes(avatarBytes)
+                    if (dest.exists()) dest.delete()
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true)
+                        tmp.delete()
+                    }
+                    existing.avatarPath?.takeIf { it != dest.absolutePath }?.let { runCatching { File(it).delete() } }
+                    deletePeerAvatarFilesExcept(contactId, dest.name)
+                    dest.absolutePath
+                }.getOrElse {
+                    runCatching { tmp.delete() }
+                    return false
+                }
+            }
+        }
+        contacts[contactId] = existing.copy(
+            avatarPath = newPath,
+            avatarId = avatarStyle?.let { OnionContact.canonicalAvatarId(it) } ?: existing.avatarId,
+            nickname = nickname?.trim()?.takeIf { it.length in 1..40 } ?: existing.nickname
+        )
+        saveContacts()
+        updateFlow()
+        return true
+    }
+
+    fun acceptIncomingHdProfilePhoto(
+        contactId: String,
+        tempCompletedPath: String,
+        markerFileName: String
+    ): Boolean {
+        val existing = contacts[contactId] ?: return false
+        val srcFile = File(tempCompletedPath)
+        if (!srcFile.exists() || !srcFile.isFile) return false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(srcFile.absolutePath, bounds)
+        if (bounds.outWidth !in 1..1024 || bounds.outHeight !in 1..1024) {
+            runCatching { srcFile.delete() }
+            return false
+        }
+        val cleanToken = markerFileName
+            .removePrefix(HD_PROFILE_AVATAR_PREFIX)
+            .trim()
+            .lowercase()
+            .replace(Regex("[^a-f0-9]"), "")
+            .take(8)
+            .ifBlank { "hd" }
+        val dest = File(contactAvatarDir, "peer_hd_${contactId}_${cleanToken}.webp")
+        val movedPath = runCatching {
+            if (dest.exists()) dest.delete()
+            if (!srcFile.renameTo(dest)) {
+                srcFile.copyTo(dest, overwrite = true)
+                srcFile.delete()
+            }
+            existing.avatarPath?.takeIf { it != dest.absolutePath }?.let { runCatching { File(it).delete() } }
+            deletePeerAvatarFilesExcept(contactId, dest.name)
+            dest.absolutePath
+        }.getOrElse {
+            runCatching { srcFile.delete() }
+            return false
+        }
+        contacts[contactId] = existing.copy(avatarPath = movedPath)
+        saveContacts()
+        updateFlow()
+        return true
+    }
+
+    private fun deletePeerAvatarFiles(contactId: String) {
+        deletePeerAvatarFilesExcept(contactId, keepFileName = null)
+    }
+
+    private fun deletePeerAvatarFilesExcept(contactId: String, keepFileName: String?) {
+        runCatching {
+            contactAvatarDir.listFiles()
+                ?.filter {
+                    it.name != keepFileName && (
+                        it.name == "peer_${contactId}.webp" ||
+                            it.name.startsWith("peer_${contactId}_") ||
+                            it.name.startsWith("peer_hd_${contactId}_")
+                        )
+                }
+                ?.forEach { it.delete() }
+        }
     }
 
     fun getMyShareableLink(mailboxOnion: String? = getMyMailboxOnion()): String =
@@ -347,6 +641,7 @@ class OnionContactManager private constructor(private val context: Context) {
                     needsRendezvous = if (!normalized.requiresRendezvous()) false else samePublicKey.needsRendezvous,
                     mailboxOnion = normalized.mailboxOnion ?: samePublicKey.mailboxOnion,
                     avatarId = normalized.avatarId,
+                    avatarPath = normalized.avatarPath ?: samePublicKey.avatarPath,
                     ephemeralRendezvousId = normalized.ephemeralRendezvousId ?: samePublicKey.ephemeralRendezvousId,
                     lastSeenOnline = System.currentTimeMillis()
                 )
@@ -495,7 +790,9 @@ class OnionContactManager private constructor(private val context: Context) {
     }
 
     fun removeContact(contactId: String) {
-        contacts.remove(contactId)
+        val removed = contacts.remove(contactId)
+        removed?.avatarPath?.let { runCatching { File(it).delete() } }
+        deletePeerAvatarFiles(contactId)
         saveContacts()
         updateFlow()
     }
@@ -577,7 +874,8 @@ class OnionContactManager private constructor(private val context: Context) {
             avatarId = OnionContact.canonicalAvatarId(contact.avatarId),
             nickname = contact.nickname.trim().ifBlank { "Unknown" },
             needsRendezvous = unresolved,
-            trustState = contact.trustState ?: TorContactTrustState.UNVERIFIED
+            trustState = contact.trustState ?: TorContactTrustState.UNVERIFIED,
+            avatarPath = contact.avatarPath?.takeIf { it.isNotBlank() && File(it).exists() }
         )
     }
 

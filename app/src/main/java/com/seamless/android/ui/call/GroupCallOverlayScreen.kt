@@ -10,6 +10,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
+import coil.compose.rememberAsyncImagePainter
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -1229,6 +1231,21 @@ private fun GroupParticipantTile(
         System.currentTimeMillis() - participant.lastReactionAtMs <= 4_200L
     }
 
+    val context = LocalContext.current
+    val torContacts by com.seamless.android.net.OnionContactManager.getInstance(context).contactsFlow.collectAsState()
+    val tileAvatarPath = remember(torContacts, participant.onionAddress, participant.isLocal) {
+        val cm = com.seamless.android.net.OnionContactManager.getInstance(context)
+        val rawPath = if (participant.isLocal) {
+            cm.getMyContactInfo().avatarPath
+        } else {
+            val targetCanon = com.seamless.android.net.OnionContactManager.OnionContact
+                .canonicalizeOnionEndpoint(participant.onionAddress)
+            torContacts.firstOrNull {
+                com.seamless.android.net.OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == targetCanon
+            }?.avatarPath
+        }
+        rawPath?.takeIf { File(it).exists() }
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
@@ -1278,12 +1295,21 @@ private fun GroupParticipantTile(
                         .border(1.5.dp, avatarTint.copy(alpha = 0.65f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        initial,
-                        color = GrpTextPrimary,
-                        fontSize = if (isSpotlight) 32.sp else 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    if (tileAvatarPath != null) {
+                        Image(
+                            painter = rememberAsyncImagePainter(File(tileAvatarPath)),
+                            contentDescription = participant.nickname,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                        )
+                    } else {
+                        Text(
+                            initial,
+                            color = GrpTextPrimary,
+                            fontSize = if (isSpotlight) 32.sp else 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }

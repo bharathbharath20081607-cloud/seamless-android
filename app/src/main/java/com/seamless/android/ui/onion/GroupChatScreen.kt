@@ -581,7 +581,7 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                     burnPlaceholder = "View-Once group secret…",
                     canSend = text.isNotBlank(),
                     mediaEnabled = !isSendingMedia,
-                    isSending = isSendingMedia,
+                    isSending = false,
                     burnOnReadArmed = burnOnReadArmed,
                     onToggleBurnOnRead = { burnOnReadArmed = !burnOnReadArmed },
                     isRecordingVoice = isRecordingVoice,
@@ -1754,7 +1754,7 @@ private fun MessageActionSheet(
 }
 
 @Composable
-private fun FullscreenPhotoDialog(path: String, onDismiss: () -> Unit) {
+internal fun FullscreenPhotoDialog(path: String, onDismiss: () -> Unit) {
     val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = path) {
         value = withContext(Dispatchers.IO) { decodeScaledFileBitmap(path, maxDimensionPx = 2048) }
     }
@@ -1816,8 +1816,10 @@ private fun GroupInfoSheet(
     val scope = rememberCoroutineScope()
     val service = remember { TorGroupMessaging.getInstance(context) }
     val contactManager = remember { OnionContactManager.getInstance(context) }
-    val myOnion = remember {
-        OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contactManager.getMyContactInfo().onionAddress)
+    val allContacts by contactManager.contactsFlow.collectAsState()
+    val myContact = remember(allContacts) { contactManager.getMyContactInfo() }
+    val myOnion = remember(myContact) {
+        OnionContactManager.OnionContact.canonicalizeOnionEndpoint(myContact.onionAddress)
     }
 
     var showAdd by remember { mutableStateOf(false) }
@@ -1825,6 +1827,7 @@ private fun GroupInfoSheet(
     var showTimerDialog by remember { mutableStateOf(false) }
     var showLeave by remember { mutableStateOf(false) }
     var memberToRemove by remember { mutableStateOf<GroupMemberEntity?>(null) }
+    var viewingMemberProfile by remember { mutableStateOf<ProfilePreviewSpec?>(null) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var renameText by remember(group.name) { mutableStateOf(group.name) }
 
@@ -1907,13 +1910,35 @@ private fun GroupInfoSheet(
                     val isOnline = isMe || connectedPeers.any {
                         OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == canonicalMember
                     }
+                    val memberContact = if (isMe) {
+                        myContact
+                    } else {
+                        allContacts.firstOrNull {
+                            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == canonicalMember
+                        }
+                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        GroupAvatar(member.memberNickname, size = 42.dp, onlineCount = if (isOnline) 1 else 0)
+                        OnionAvatar(
+                            label = member.memberNickname,
+                            online = isOnline,
+                            avatarId = memberContact?.avatarId ?: "aurora",
+                            size = 42.dp,
+                            avatarPath = memberContact?.avatarPath,
+                            onClick = {
+                                viewingMemberProfile = ProfilePreviewSpec(
+                                    title = member.memberNickname + if (isMe) " (you)" else "",
+                                    subtitle = if (isOnline) "Online · Group Member" else "Group Member",
+                                    avatarPath = memberContact?.avatarPath,
+                                    avatarId = memberContact?.avatarId ?: "aurora",
+                                    online = isOnline
+                                )
+                            }
+                        )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2007,6 +2032,16 @@ private fun GroupInfoSheet(
             ) { Text("Leave group", fontWeight = FontWeight.Bold) }
             Spacer(Modifier.height(18.dp))
         }
+    }
+
+    viewingMemberProfile?.let { spec ->
+        FullscreenProfilePhotoViewer(
+            title = spec.title,
+            subtitle = spec.subtitle,
+            avatarPath = spec.avatarPath,
+            avatarId = spec.avatarId,
+            onDismiss = { viewingMemberProfile = null }
+        )
     }
 
     if (showAdd) {

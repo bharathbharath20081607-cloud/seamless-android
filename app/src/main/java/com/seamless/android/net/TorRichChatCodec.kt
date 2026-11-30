@@ -23,6 +23,7 @@ object TorRichChatCodec {
     private const val BURN_TEXT_PREFIX = "⟦sburn:v1:"
     private const val ATT_DESC_PREFIX = "⟦satt:v1:"
     private const val CTRL_PREFIX = "⟦sctrl:v1:"
+    private const val PROFILE_SYNC_PREFIX = "⟦sprof:v1:"
     private const val MARKER_SUFFIX = "⟧"
 
     data class ParsedReplyEnvelope(
@@ -59,6 +60,13 @@ object TorRichChatCodec {
         val emoji: String = "",
         val reactionAction: String = "add",
         val timestamp: Long = System.currentTimeMillis()
+    )
+
+    data class ProfileSyncPayload(
+        val avatarHash: String,
+        val avatarStyle: String = "aurora",
+        val nickname: String = "",
+        val avatarBytes: ByteArray? = null
     )
 
     fun formatWithReply(
@@ -219,11 +227,54 @@ object TorRichChatCodec {
         }.getOrNull()
     }
 
+    fun encodeProfileSync(payload: ProfileSyncPayload): String {
+        val cleanHash = payload.avatarHash.trim().lowercase(Locale.US).take(32).ifBlank { "none" }
+        val cleanStyle = payload.avatarStyle.trim().lowercase(Locale.US).replace("|", "").take(16).ifBlank { "aurora" }
+        val cleanNick = Base64.encodeToString(
+            payload.nickname.trim().take(36).toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP
+        )
+        val imgB64 = if (cleanHash == "none" || payload.avatarBytes == null || payload.avatarBytes.isEmpty()) {
+            ""
+        } else {
+            require(payload.avatarBytes.size <= 2_600) { "Compact Tor profile photo must be <= 2600 bytes" }
+            Base64.encodeToString(payload.avatarBytes, Base64.NO_WRAP)
+        }
+        return "$PROFILE_SYNC_PREFIX$cleanHash|$cleanStyle|$cleanNick|$imgB64$MARKER_SUFFIX"
+    }
+
+    fun parseProfileSync(rawText: String): ProfileSyncPayload? {
+        val trimmed = rawText.trim()
+        if (!trimmed.startsWith(PROFILE_SYNC_PREFIX) || !trimmed.endsWith(MARKER_SUFFIX)) return null
+        val inner = trimmed.substring(PROFILE_SYNC_PREFIX.length, trimmed.length - MARKER_SUFFIX.length)
+        val parts = inner.split('|', limit = 4)
+        if (parts.size < 4) return null
+        val hash = parts[0].trim().lowercase(Locale.US).takeIf { it.length in 1..32 } ?: return null
+        val style = parts[1].trim().lowercase(Locale.US).ifBlank { "aurora" }
+        val nick = runCatching {
+            if (parts[2].isEmpty()) "" else String(Base64.decode(parts[2], Base64.NO_WRAP), Charsets.UTF_8).trim().take(40)
+        }.getOrDefault("")
+        val bytes = if (hash == "none" || parts[3].isBlank()) {
+            null
+        } else {
+            runCatching { Base64.decode(parts[3], Base64.NO_WRAP) }
+                .getOrNull()
+                ?.takeIf { it.size in 1..2_600 } ?: return null
+        }
+        return ProfileSyncPayload(
+            avatarHash = hash,
+            avatarStyle = style,
+            nickname = nick,
+            avatarBytes = bytes
+        )
+    }
+
     fun friendlyPreviewText(rawText: String, mimeType: String? = null): String {
         val body = parseReply(rawText).body
         if (body == BURNED_CAPSULE_TEXT) return BURNED_CAPSULE_TEXT
         if (body == DELETED_DIRECT_MESSAGE_TEXT) return DELETED_DIRECT_MESSAGE_TEXT
         if (parseBurnText(body) != null) return "🔥 View-Once Capsule"
+        if (parseProfileSync(body) != null) return "👤 Updated profile"
         parseAttachmentDescriptor(body)?.let { desc ->
             if (desc.viewOnce) return "🔥 View-Once Capsule"
             return when (desc.kind) {

@@ -1,7 +1,9 @@
 package com.seamless
 
 import android.content.Context
+import android.graphics.Bitmap
 import androidx.test.core.app.ApplicationProvider
+import com.seamless.android.net.OnionContactManager
 import com.seamless.android.net.OnionMessageProtocol
 import com.seamless.android.net.OnionMessageQueue
 import com.seamless.android.net.TorAttachmentTransfer
@@ -17,6 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -373,6 +376,231 @@ class TorPdfAndLargeTransferTest {
             assertTrue(queue.getPendingMessages(recipient).isEmpty())
         } finally {
             queue.clearAll()
+        }
+    }
+
+    @Test
+    fun messageQueue_expressAndBulkLanesAreIsolated() = runBlocking {
+        val queue = OnionMessageQueue.getInstance(context)
+        queue.clearAll()
+        try {
+            val recipient = "peer23456789012345678901234567890123456789012345678901234.onion:18888"
+            val uiId = UUID.randomUUID().toString()
+            val transferId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val totalBytes = 200 * TorAttachmentTransfer.CHUNK_BYTES
+            val specs = (0 until 200).map { i ->
+                OnionMessageQueue.BatchFrameSpec(
+                    lazyId = UUID.randomUUID(),
+                    lazySpec = OnionMessageQueue.LazyFileFrameSpec(
+                        OnionMessageProtocol.FrameType.FILE_CHUNK.code,
+                        i.toLong(),
+                        now,
+                        transferId,
+                        "/nonexistent/x.mp4",
+                        i,
+                        TorAttachmentTransfer.CHUNK_BYTES,
+                        totalBytes
+                    ),
+                    uiMessageId = uiId,
+                    completesUiMessage = false
+                )
+            }
+            queue.enqueueBatch(recipient, specs)
+            queue.enqueue(recipient, OnionMessageProtocol.createMessageFrame("hi", 1L))
+
+            val express = queue.getPendingExpressMessages(recipient)
+            val bulk = queue.getPendingBulkMessages(recipient)
+            assertEquals(1, express.size)
+            assertTrue(bulk.size in 1..96)
+            assertTrue(bulk.none { it.lazyFileSpec == null })
+        } finally {
+            queue.clearAll()
+        }
+    }
+
+    @Test
+    fun messageQueue_cancelUiMessagesRemovesDeletedAttachmentFrames() = runBlocking {
+        val queue = OnionMessageQueue.getInstance(context)
+        queue.clearAll()
+        try {
+            val recipient = "peer23456789012345678901234567890123456789012345678901234.onion:18888"
+            val uiId = UUID.randomUUID().toString()
+            val transferId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val totalBytes = 200 * TorAttachmentTransfer.CHUNK_BYTES
+            val specs = (0 until 200).map { i ->
+                OnionMessageQueue.BatchFrameSpec(
+                    lazyId = UUID.randomUUID(),
+                    lazySpec = OnionMessageQueue.LazyFileFrameSpec(
+                        OnionMessageProtocol.FrameType.FILE_CHUNK.code,
+                        i.toLong(),
+                        now,
+                        transferId,
+                        "/nonexistent/x.mp4",
+                        i,
+                        TorAttachmentTransfer.CHUNK_BYTES,
+                        totalBytes
+                    ),
+                    uiMessageId = uiId,
+                    completesUiMessage = false
+                )
+            }
+            queue.enqueueBatch(recipient, specs)
+            queue.enqueue(recipient, OnionMessageProtocol.createMessageFrame("hi", 1L))
+
+            val closedPaths = queue.cancelUiMessages(setOf(uiId))
+            assertTrue(queue.getPendingBulkMessages(recipient).isEmpty())
+            assertEquals(1, queue.getPendingExpressMessages(recipient).size)
+            assertTrue(closedPaths.contains("/nonexistent/x.mp4"))
+        } finally {
+            queue.clearAll()
+        }
+    }
+
+    @Test
+    fun messageQueue_adaptiveWindowStartsAt96AndGrowsOnAcks() = runBlocking {
+        val queue = OnionMessageQueue.getInstance(context)
+        queue.clearAll()
+        try {
+            val recipient = "peer23456789012345678901234567890123456789012345678901234.onion:18888"
+            val uiId = UUID.randomUUID().toString()
+            val transferId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val totalBytes = 400 * TorAttachmentTransfer.CHUNK_BYTES
+            val specs = (0 until 400).map { i ->
+                OnionMessageQueue.BatchFrameSpec(
+                    lazyId = UUID.randomUUID(),
+                    lazySpec = OnionMessageQueue.LazyFileFrameSpec(
+                        OnionMessageProtocol.FrameType.FILE_CHUNK.code,
+                        i.toLong(),
+                        now,
+                        transferId,
+                        "/nonexistent/x.mp4",
+                        i,
+                        TorAttachmentTransfer.CHUNK_BYTES,
+                        totalBytes
+                    ),
+                    uiMessageId = uiId,
+                    completesUiMessage = false
+                )
+            }
+            queue.enqueueBatch(recipient, specs)
+
+            assertEquals(96, queue.currentAttachmentWindow(recipient))
+            val first = queue.getPendingBulkMessages(recipient)
+            assertEquals(96, first.size)
+
+            val ids = first.map { it.id }
+            queue.markSendingBatch(ids)
+            queue.markSentBatch(ids)
+            assertTrue(queue.getPendingBulkMessages(recipient).isEmpty())
+
+            queue.markDeliveredBatch(ids)
+            assertTrue(queue.currentAttachmentWindow(recipient) > 96)
+            assertTrue(queue.getPendingBulkMessages(recipient).isNotEmpty())
+        } finally {
+            queue.clearAll()
+        }
+    }
+
+    @Test
+    fun profileSyncCodec_roundTripsCompactAndHdAvatarWithoutDowngrade() {
+        val thumbBmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.CYAN)
+        }
+        val thumbOut = ByteArrayOutputStream()
+        @Suppress("DEPRECATION")
+        thumbBmp.compress(Bitmap.CompressFormat.WEBP, 75, thumbOut)
+        thumbBmp.recycle()
+        val thumbBytes = thumbOut.toByteArray()
+        assertTrue(thumbBytes.size in 1..2_550)
+
+        val hash16 = MessageDigest.getInstance("SHA-256")
+            .digest(thumbBytes)
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+
+        val wireText = TorRichChatCodec.encodeProfileSync(
+            TorRichChatCodec.ProfileSyncPayload(
+                avatarHash = hash16,
+                avatarStyle = "orchid",
+                nickname = "Alice",
+                avatarBytes = thumbBytes
+            )
+        )
+        assertTrue(wireText.toByteArray(Charsets.UTF_8).size <= 3_700)
+        val parsed = TorRichChatCodec.parseProfileSync(wireText)
+        assertNotNull(parsed)
+        assertEquals(hash16, parsed!!.avatarHash)
+        assertEquals("orchid", parsed.avatarStyle)
+        assertEquals("Alice", parsed.nickname)
+        assertArrayEquals(thumbBytes, parsed.avatarBytes)
+
+        val contactManager = OnionContactManager.getInstance(context)
+        val contactId = "prof-sync-test-${UUID.randomUUID()}"
+        val testOnion = "alice234567890123456789012345678901234567890123456789012.onion:18888"
+        val testContact = OnionContactManager.OnionContact(
+            id = contactId,
+            nickname = "Alice",
+            onionAddress = testOnion,
+            publicKey = "b".repeat(64)
+        )
+        assertTrue(contactManager.addContact(testContact))
+        val tempHdFile = File.createTempFile("hd_avatar_", ".webp", context.cacheDir)
+        try {
+            assertTrue(
+                contactManager.updateContactProfilePhoto(
+                    contactId = contactId,
+                    avatarBytes = parsed.avatarBytes,
+                    avatarHash = parsed.avatarHash,
+                    avatarStyle = parsed.avatarStyle,
+                    nickname = parsed.nickname
+                )
+            )
+            val thumbPath = contactManager.getContact(contactId)?.avatarPath
+            assertNotNull(thumbPath)
+            assertTrue(File(thumbPath!!).exists())
+
+            val hdBmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(android.graphics.Color.MAGENTA)
+            }
+            tempHdFile.outputStream().use {
+                @Suppress("DEPRECATION")
+                hdBmp.compress(Bitmap.CompressFormat.WEBP, 80, it)
+            }
+            hdBmp.recycle()
+
+            assertTrue(
+                contactManager.acceptIncomingHdProfilePhoto(
+                    contactId = contactId,
+                    tempCompletedPath = tempHdFile.absolutePath,
+                    markerFileName = "${OnionContactManager.HD_PROFILE_AVATAR_PREFIX}$hash16"
+                )
+            )
+            val hdPath = contactManager.getContact(contactId)?.avatarPath
+            assertNotNull(hdPath)
+            assertTrue(File(hdPath!!).name.startsWith("peer_hd_${contactId}_"))
+            assertTrue(File(hdPath).exists())
+            assertFalse(File(thumbPath).exists())
+
+            // Re-receiving an out-of-order Tier-1 thumbnail with the same hash must not downgrade the HD avatar
+            assertTrue(
+                contactManager.updateContactProfilePhoto(
+                    contactId = contactId,
+                    avatarBytes = parsed.avatarBytes,
+                    avatarHash = parsed.avatarHash
+                )
+            )
+            val preservedPath = contactManager.getContact(contactId)?.avatarPath
+            assertEquals(hdPath, preservedPath)
+            assertTrue(File(hdPath).exists())
+
+            contactManager.removeContact(contactId)
+            assertFalse(File(hdPath).exists())
+        } finally {
+            contactManager.removeContact(contactId)
+            tempHdFile.delete()
         }
     }
 }

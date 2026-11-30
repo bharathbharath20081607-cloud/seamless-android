@@ -650,7 +650,7 @@ class TorAttachmentTransfer(private val context: Context) {
                     transfer.receivedCount--
                     return ChunkResult.Rejected
                 }
-            } else if (++transfer.dirtyChunksSincePersist >= 8) {
+            } else if (++transfer.dirtyChunksSincePersist >= 96) {
                 transfer.dirtyChunksSincePersist = 0
                 persistIncoming(transfer, synchronous = false)
             }
@@ -763,6 +763,40 @@ class TorAttachmentTransfer(private val context: Context) {
         }
     }
 
+    private fun abortIncomingWhere(predicate: (IncomingTransfer) -> Boolean): Int {
+        val now = System.currentTimeMillis()
+        var count = 0
+        for ((key, transfer) in incoming.entries.toList()) {
+            if (!predicate(transfer) || !incoming.remove(key, transfer)) continue
+            synchronized(transfer) {
+                runCatching { transfer.raf?.close() }
+                transfer.raf = null
+            }
+            val tid = transfer.meta.transferId
+            incomingMetaByTransferId.remove(tid)
+            transferSenders.remove(tid)
+            _incomingProgressFlow.update { it - (transfer.meta.groupMessageId ?: transfer.messageId.toString()) }
+            runCatching { tempFile(transfer.sender, tid).delete() }
+            runCatching {
+                File(attachmentDirectory, "preview_${tid}.webp").delete()
+                File(attachmentDirectory, "streaming_${tid}.part").delete()
+            }
+            recentCompletedReceipts[receiptPrefsKey(transfer.sender, tid)] = now
+            transferPrefs.edit()
+                .remove(transferPrefsKey(transfer.sender, tid))
+                .remove(transferSenderPrefsKey(tid))
+                .putLong(receiptPrefsKey(transfer.sender, tid), now)
+                .apply()
+            count++
+        }
+        return count
+    }
+
+    fun abortIncomingForMessage(messageId: UUID): Int = abortIncomingWhere { it.messageId == messageId }
+
+    fun abortIncomingForGroupMessage(groupMessageId: String): Int =
+        abortIncomingWhere { it.meta.groupMessageId == groupMessageId }
+
     /** Clears resumable transfer state only after the chat row is durable. */
     fun completeIncoming(sender: String, transferId: UUID) {
         val normSender = canonicalSender(sender)
@@ -860,6 +894,10 @@ class TorAttachmentTransfer(private val context: Context) {
                 normalizedMime = normMime
             )
         } else {
+            val dest = finalFile("outgoing", transferId, normMime)
+            if (validHint != null && runCatching { sourceFile.renameTo(dest) }.getOrDefault(false)) {
+                return StagedOutgoingFile(dest.absolutePath, len.toInt(), validHint, normMime)
+            }
             sourceFile.inputStream().use { input ->
                 stageOutgoingFromStream(transferId, input, normMime, maxBytes)
             }

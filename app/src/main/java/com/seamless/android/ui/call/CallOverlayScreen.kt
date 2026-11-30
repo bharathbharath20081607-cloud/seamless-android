@@ -133,6 +133,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.rememberAsyncImagePainter
+import java.io.File
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
@@ -420,6 +422,15 @@ private fun MinimizedCallBanner(
 ) {
     val callHaptics = rememberCallHaptics()
     val view = LocalView.current
+    val context = LocalContext.current
+    val torContacts by com.seamless.android.net.OnionContactManager.getInstance(context).contactsFlow.collectAsState()
+    val peerAvatarPath = remember(torContacts, session.peerOnion) {
+        val targetCanon = com.seamless.android.net.OnionContactManager.OnionContact
+            .canonicalizeOnionEndpoint(session.peerOnion)
+        torContacts.firstOrNull {
+            com.seamless.android.net.OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == targetCanon
+        }?.avatarPath?.takeIf { File(it).exists() }
+    }
     val tiltState = rememberTiltLightState(enabled = true)
     val isDirectP2p = session.transportMode == CallTransportMode.DIRECT_P2P
     val accentColor by animateColorAsState(
@@ -531,12 +542,21 @@ private fun MinimizedCallBanner(
                                 shape = CircleShape
                             )
                     ) {
-                        Text(
-                            text = session.peerNickname.firstOrNull()?.uppercase() ?: "?",
-                            color = TextPlatinum,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
-                        )
+                        if (peerAvatarPath != null) {
+                            Image(
+                                painter = rememberAsyncImagePainter(File(peerAvatarPath)),
+                                contentDescription = session.peerNickname,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().clip(CircleShape)
+                            )
+                        } else {
+                            Text(
+                                text = session.peerNickname.firstOrNull()?.uppercase() ?: "?",
+                                color = TextPlatinum,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.width(10.dp))
@@ -1152,8 +1172,18 @@ private fun FullScreenCallView(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        val torContactsForOrb by com.seamless.android.net.OnionContactManager.getInstance(LocalContext.current)
+                            .contactsFlow.collectAsState()
+                        val orbPeerAvatarPath = remember(torContactsForOrb, session.peerOnion) {
+                            val targetCanon = com.seamless.android.net.OnionContactManager.OnionContact
+                                .canonicalizeOnionEndpoint(session.peerOnion)
+                            torContactsForOrb.firstOrNull {
+                                com.seamless.android.net.OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == targetCanon
+                            }?.avatarPath?.takeIf { File(it).exists() }
+                        }
                         VoiceReactiveAvatarOrb(
                             peerNickname = session.peerNickname,
+                            peerAvatarPath = orbPeerAvatarPath,
                             callState = session.state,
                             primaryAccent = primaryAccent,
                             secondaryAccent = secondaryAccent,
@@ -2346,6 +2376,7 @@ private fun CallStatusHeadline(session: CallSessionInfo, primaryAccent: Color) {
 @Composable
 private fun VoiceReactiveAvatarOrb(
     peerNickname: String,
+    peerAvatarPath: String? = null,
     callState: CallState,
     primaryAccent: Color,
     secondaryAccent: Color,
@@ -2596,26 +2627,35 @@ private fun VoiceReactiveAvatarOrb(
                     shape = medallionShape
                 )
         ) {
-            // Draw-phase gravity tilt specular lens sheen inside crystal medallion (zero recomposition)
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val tilt = tiltState.value
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(Color.White.copy(alpha = 0.14f), Color.Transparent),
-                        center = Offset(
-                            size.width * (0.32f + tilt.x * 0.24f),
-                            size.height * (0.26f + tilt.y * 0.24f)
-                        ),
-                        radius = size.width * 0.65f
+            if (peerAvatarPath != null) {
+                Image(
+                    painter = rememberAsyncImagePainter(File(peerAvatarPath)),
+                    contentDescription = peerNickname,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().clip(CircleShape)
+                )
+            } else {
+                // Draw-phase gravity tilt specular lens sheen inside crystal medallion (zero recomposition)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val tilt = tiltState.value
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.14f), Color.Transparent),
+                            center = Offset(
+                                size.width * (0.32f + tilt.x * 0.24f),
+                                size.height * (0.26f + tilt.y * 0.24f)
+                            ),
+                            radius = size.width * 0.65f
+                        )
                     )
+                }
+                Text(
+                    text = peerNickname.firstOrNull()?.uppercase() ?: "?",
+                    color = TextPlatinum,
+                    fontSize = 42.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
-            Text(
-                text = peerNickname.firstOrNull()?.uppercase() ?: "?",
-                color = TextPlatinum,
-                fontSize = 42.sp,
-                fontWeight = FontWeight.SemiBold
-            )
         }
     }
 }

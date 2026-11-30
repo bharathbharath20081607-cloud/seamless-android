@@ -950,7 +950,11 @@ class TorGroupMessaging private constructor(context: Context) {
     /** Deletes the local copy only (history + roster). Does not notify anyone. */
     suspend fun deleteLocal(groupId: String) {
         val existingMessages = runCatching { groupDao.getGroupMessages(groupId).first() }.getOrDefault(emptyList())
+        val messagingService = TorMessagingService.getInstance(appContext)
         existingMessages.forEach { msg ->
+            if (msg.isFromMe && msg.attachmentPath != null) {
+                runCatching { messagingService.cancelOutgoingTransfers(msg.id, msg.attachmentPath) }
+            }
             msg.attachmentPath?.let { path ->
                 runCatching { File(path).delete() }
             }
@@ -1205,6 +1209,9 @@ class TorGroupMessaging private constructor(context: Context) {
             "Only the sender or an admin can delete this message"
         }
 
+        if (existing.isFromMe) {
+            TorMessagingService.getInstance(appContext).cancelOutgoingTransfers(messageId, existing.attachmentPath)
+        }
         TorRichChatCodec.AegisShredder.shredPath(existing.attachmentPath)
         groupDao.markGroupMessageDeleted(messageId, DELETED_MESSAGE_TEXT)
         synchronized(prefsLock) {
@@ -1803,6 +1810,10 @@ class TorGroupMessaging private constructor(context: Context) {
         pageCount: Int = 0,
         sha256Hex: String = ""
     ): Boolean {
+        if (messageId in _deletedMessageIdsFlow.value) {
+            runCatching { File(path).delete() }
+            return true
+        }
         if (!sender.isEligibleForGroupMessaging() || chronoDag.isGroupTombstoned(groupId)) {
             runCatching { File(path).delete() }
             return false
@@ -2707,6 +2718,7 @@ class TorGroupMessaging private constructor(context: Context) {
         }
         TorRichChatCodec.AegisShredder.shredPath(existing.attachmentPath)
         groupDao.markGroupMessageDeleted(targetId, DELETED_MESSAGE_TEXT)
+        TorMessagingService.getInstance(appContext).abortIncomingGroupAttachment(targetId)
         synchronized(prefsLock) {
             prefs.edit().putBoolean("deleted:$targetId", true).apply()
         }

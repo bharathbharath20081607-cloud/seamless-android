@@ -153,12 +153,87 @@ fun OnionContactsScreen(
     val recentMessages by messageRepository.getRecentConversations().collectAsState(initial = emptyList())
     val activeGroupRooms by com.seamless.android.call.GroupCallManager.getInstance(context)
         .activeRoomsByGroupFlow.collectAsState()
+    val userProfile by com.seamless.android.profile.ProfileManager.getInstance(context)
+        .currentUserProfile.collectAsState()
 
     var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
     var showShareSheet by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showQrInput by remember { mutableStateOf(false) }
     var showCreateGroup by remember { mutableStateOf(false) }
+    var quickViewContact by remember { mutableStateOf<OnionContactManager.OnionContact?>(null) }
+    var fullscreenProfileSpec by remember { mutableStateOf<ProfilePreviewSpec?>(null) }
+    var pendingQuickCall by remember { mutableStateOf<Pair<OnionContactManager.OnionContact, Boolean>?>(null) }
+    val callManager = remember { com.seamless.android.call.SeamlessCallManager.getInstance(context) }
+    val quickMicLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val pending = pendingQuickCall
+        pendingQuickCall = null
+        if (granted && pending != null) {
+            callManager.startOutgoingCall(pending.first, isVideoCall = false)
+        } else if (!granted) {
+            Toast.makeText(context, "Microphone permission is required for voice calls", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val quickVideoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        val pending = pendingQuickCall
+        pendingQuickCall = null
+        val hasMic = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val hasCam = grants[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (pending != null) {
+            when {
+                hasMic && hasCam -> callManager.startOutgoingCall(pending.first, isVideoCall = true)
+                hasMic -> {
+                    Toast.makeText(context, "Camera permission denied — starting voice call", Toast.LENGTH_SHORT).show()
+                    callManager.startOutgoingCall(pending.first, isVideoCall = false)
+                }
+                else -> Toast.makeText(context, "Microphone and camera permissions are required for video calls", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    fun launchContactCallFromHub(target: OnionContactManager.OnionContact, isVideo: Boolean) {
+        val trust = target.effectiveTrustState()
+        if (trust == TorContactTrustState.BLOCKED) {
+            Toast.makeText(context, "Contact is blocked", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (trust == TorContactTrustState.KEY_CHANGED) {
+            Toast.makeText(context, "Verify this contact before calling", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (target.requiresRendezvous()) {
+            Toast.makeText(context, "Ask them to share their ready contact first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!isVideo) {
+            if (hasMic) {
+                callManager.startOutgoingCall(target, isVideoCall = false)
+            } else {
+                pendingQuickCall = target to false
+                quickMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        } else {
+            val hasCam = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (hasMic && hasCam) {
+                callManager.startOutgoingCall(target, isVideoCall = true)
+            } else {
+                pendingQuickCall = target to true
+                val needed = buildList {
+                    if (!hasMic) add(Manifest.permission.RECORD_AUDIO)
+                    if (!hasCam) add(Manifest.permission.CAMERA)
+                }.toTypedArray()
+                quickVideoLauncher.launch(needed)
+            }
+        }
+    }
     var bannerDismissed by remember { mutableStateOf(false) }
     var notifHealthy by remember { mutableStateOf(com.seamless.android.util.TorReliabilityHelper.isTorChannelAudible(context)) }
     var batteryHealthy by remember { mutableStateOf(com.seamless.android.util.TorReliabilityHelper.isBatteryOptimizationIgnored(context)) }
@@ -234,6 +309,21 @@ fun OnionContactsScreen(
                     }
                 },
                 actions = {
+                    val myProfileContact = remember(hiddenStatus.onionAddress, userProfile) {
+                        contactManager.getMyContactInfo()
+                    }
+                    OnionAvatar(
+                        label = myProfileContact.nickname,
+                        online = serviceState == TorMessagingService.ServiceState.RUNNING,
+                        avatarId = myProfileContact.avatarId,
+                        size = 34.dp,
+                        avatarPath = myProfileContact.avatarPath,
+                        onClick = {
+                            showShareSheet = true
+                            onShareMyContact()
+                        }
+                    )
+                    Spacer(Modifier.width(4.dp))
                     IconButton(onClick = {
                         showShareSheet = true
                         onShareMyContact()
@@ -443,6 +533,9 @@ fun OnionContactsScreen(
                                     contact = contact,
                                     lastMessage = lastMessage,
                                     isOnline = connectedPeers.contains(contact.onionAddress),
+                                    onAvatarClick = {
+                                        quickViewContact = contact
+                                    },
                                     onClick = { onContactClick(contact) }
                                 )
                             }
@@ -521,6 +614,57 @@ fun OnionContactsScreen(
             }
         )
     }
+
+    quickViewContact?.let { target ->
+        val online = connectedPeers.contains(target.onionAddress)
+        val subtitle = if (online) "Online · End-to-End Encrypted" else "End-to-End Encrypted"
+        WhatsAppProfileQuickDialog(
+            spec = ProfilePreviewSpec(
+                title = target.nickname,
+                subtitle = subtitle,
+                avatarPath = target.avatarPath,
+                avatarId = target.avatarId,
+                online = online
+            ),
+            onDismiss = { quickViewContact = null },
+            onExpandFullscreen = {
+                quickViewContact = null
+                fullscreenProfileSpec = ProfilePreviewSpec(
+                    title = target.nickname,
+                    subtitle = subtitle,
+                    avatarPath = target.avatarPath,
+                    avatarId = target.avatarId,
+                    online = online
+                )
+            },
+            onMessageClick = {
+                quickViewContact = null
+                onContactClick(target)
+            },
+            onVoiceCallClick = {
+                quickViewContact = null
+                launchContactCallFromHub(target, isVideo = false)
+            },
+            onVideoCallClick = {
+                quickViewContact = null
+                launchContactCallFromHub(target, isVideo = true)
+            },
+            onInfoClick = {
+                quickViewContact = null
+                onContactClick(target)
+            }
+        )
+    }
+
+    fullscreenProfileSpec?.let { spec ->
+        FullscreenProfilePhotoViewer(
+            title = spec.title,
+            subtitle = spec.subtitle,
+            avatarPath = spec.avatarPath,
+            avatarId = spec.avatarId,
+            onDismiss = { fullscreenProfileSpec = null }
+        )
+    }
 }
 
 @Composable
@@ -579,6 +723,7 @@ private fun ContactCard(
     contact: OnionContactManager.OnionContact,
     lastMessage: TorMessageEntity?,
     isOnline: Boolean,
+    onAvatarClick: () -> Unit = {},
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
@@ -628,7 +773,14 @@ private fun ContactCard(
                 .padding(horizontal = 14.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OnionAvatar(contact.nickname, isOnline, contact.avatarId, size = 50.dp)
+            OnionAvatar(
+                contact.nickname,
+                isOnline,
+                contact.avatarId,
+                size = 50.dp,
+                avatarPath = contact.avatarPath,
+                onClick = onAvatarClick
+            )
 
             Spacer(Modifier.width(13.dp))
 
@@ -819,11 +971,34 @@ fun ShareContactSheet(onDismiss: () -> Unit) {
     val messagingService = remember { TorMessagingService.getInstance(context) }
     val hiddenServiceManager = remember { TorHiddenServiceManager.getInstance(context) }
     val hiddenStatus by hiddenServiceManager.statusFlow.collectAsState()
-    val myContact = remember(hiddenStatus.onionAddress) { contactManager.getMyContactInfo() }
+    val profileManager = remember { com.seamless.android.profile.ProfileManager.getInstance(context) }
+    val userProfile by profileManager.currentUserProfile.collectAsState()
+    val myContact = remember(hiddenStatus.onionAddress, userProfile) { contactManager.getMyContactInfo() }
     val hasRealOnion = !myContact.requiresRendezvous()
     val publishError = hiddenStatus.error?.takeIf { it.isNotBlank() }
     val shareData = remember(myContact) { myContact.toShareableLink() }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var viewFullMyPhoto by remember { mutableStateOf(false) }
+
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val savedUri = withContext(Dispatchers.IO) { profileManager.saveAvatarImage(uri) }
+            if (savedUri != null) {
+                val cur = profileManager.currentUserProfile.value
+                profileManager.saveProfile(
+                    displayName = cur?.displayName ?: myContact.nickname,
+                    avatarUri = savedUri,
+                    bio = cur?.bio.orEmpty(),
+                    avatarStyle = cur?.avatarStyle ?: myContact.avatarId
+                )
+                messagingService.broadcastMyProfileAvatarNow()
+                Toast.makeText(context, "Tor profile photo updated", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Could not load selected photo", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     LaunchedEffect(shareData, hasRealOnion) {
         qrBitmap = if (hasRealOnion) {
@@ -845,7 +1020,27 @@ fun ShareContactSheet(onDismiss: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text("Share Tor Contact", color = OnionUi.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+
+            OnionAvatar(
+                label = myContact.nickname,
+                online = hasRealOnion,
+                avatarId = myContact.avatarId,
+                size = 64.dp,
+                avatarPath = myContact.avatarPath,
+                onClick = { viewFullMyPhoto = true }
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(myContact.nickname, color = OnionUi.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = { avatarPicker.launch("image/*") }) {
+                Text(
+                    if (myContact.avatarPath.isNullOrBlank()) "Add Profile Photo" else "Change Profile Photo",
+                    color = OnionUi.Accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Spacer(Modifier.height(8.dp))
 
             Card(
                 shape = OnionUi.Corner,
@@ -944,6 +1139,16 @@ fun ShareContactSheet(onDismiss: () -> Unit) {
 
             Spacer(Modifier.height(18.dp))
         }
+    }
+
+    if (viewFullMyPhoto) {
+        FullscreenProfilePhotoViewer(
+            title = "${myContact.nickname} (You)",
+            subtitle = "Tor P2P Profile Photo",
+            avatarPath = myContact.avatarPath,
+            avatarId = myContact.avatarId,
+            onDismiss = { viewFullMyPhoto = false }
+        )
     }
 }
 
