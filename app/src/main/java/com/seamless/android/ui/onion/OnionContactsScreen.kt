@@ -170,7 +170,10 @@ fun OnionContactsScreen(
     val unreadByContact by messageRepository.getUnreadCountsByContact().collectAsState(initial = emptyMap())
     val disappearingTtls by messagingService.contactDisappearingTtlsFlow.collectAsState()
     val canonicalConnectedPeers = remember(connectedPeers) {
-        connectedPeers.map { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }.toSet()
+        connectedPeers.map {
+            OnionContactManager.OnionContact.onionHostKey(it)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
+        }.toSet()
     }
     val groupMessaging = remember { TorGroupMessaging.getInstance(context) }
     val groupDao = remember { AppDatabase.getDatabase(context).groupDao() }
@@ -200,7 +203,7 @@ fun OnionContactsScreen(
     var actionSheetContact by remember { mutableStateOf<OnionContactManager.OnionContact?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var contactFilter by remember { mutableStateOf("All") }
-    var fullscreenProfileSpec by remember { mutableStateOf<ProfilePreviewSpec?>(null) }
+    var fullscreenContactId by remember { mutableStateOf<String?>(null) }
     var pendingQuickCall by remember { mutableStateOf<Pair<OnionContactManager.OnionContact, Boolean>?>(null) }
     val callManager = remember { com.seamless.android.call.SeamlessCallManager.getInstance(context) }
     val quickMicLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -332,6 +335,12 @@ fun OnionContactsScreen(
     LaunchedEffect(serviceState) {
         if (serviceState == TorMessagingService.ServiceState.RUNNING) {
             messagingService.prewarmActiveContacts()
+        }
+    }
+
+    LaunchedEffect(serviceState, contacts.size, canonicalConnectedPeers.size) {
+        if (serviceState == TorMessagingService.ServiceState.RUNNING) {
+            messagingService.syncMissingProfilesNow()
         }
     }
 
@@ -616,7 +625,8 @@ fun OnionContactsScreen(
                             contacts
                                 .filter { contact ->
                                     val unread = unreadByContact[contact.id] ?: 0
-                                    val canon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress)
+                                    val canon = OnionContactManager.OnionContact.onionHostKey(contact.onionAddress)
+                                        .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress) }
                                     val online = canonicalConnectedPeers.contains(canon)
                                     val matchesQuery = needle.isBlank() ||
                                         contact.nickname.lowercase().contains(needle) ||
@@ -705,7 +715,8 @@ fun OnionContactsScreen(
                                         val lastMessage = recentByContact[contact.id] ?: recentMessages.firstOrNull {
                                             it.contactOnionAddress == contact.onionAddress
                                         }
-                                        val canon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress)
+                                        val canon = OnionContactManager.OnionContact.onionHostKey(contact.onionAddress)
+                                            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress) }
                                         val unread = unreadByContact[contact.id] ?: 0
                                         ContactCard(
                                             contact = contact,
@@ -714,7 +725,7 @@ fun OnionContactsScreen(
                                             unreadCount = unread,
                                             disappearingTtlMs = disappearingTtls[contact.id] ?: 0L,
                                             onAvatarClick = {
-                                                messagingService.requestPeerProfileIfMissing(contact.id)
+                                                messagingService.requestPeerProfileIfMissing(contact.id, force = true)
                                                 quickViewContact = contact
                                             },
                                             onLongClick = { actionSheetContact = contact },
@@ -806,7 +817,8 @@ fun OnionContactsScreen(
 
     quickViewContact?.let { selectedTarget ->
         val target = contacts.find { it.id == selectedTarget.id } ?: selectedTarget
-        val canonTarget = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(target.onionAddress)
+        val canonTarget = OnionContactManager.OnionContact.onionHostKey(target.onionAddress)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(target.onionAddress) }
         val online = canonicalConnectedPeers.contains(canonTarget)
         val subtitle = if (online) "Online · End-to-End Encrypted" else "End-to-End Encrypted"
         WhatsAppProfileQuickDialog(
@@ -820,13 +832,7 @@ fun OnionContactsScreen(
             onDismiss = { quickViewContact = null },
             onExpandFullscreen = {
                 quickViewContact = null
-                fullscreenProfileSpec = ProfilePreviewSpec(
-                    title = target.nickname,
-                    subtitle = subtitle,
-                    avatarPath = target.avatarPath,
-                    avatarId = target.avatarId,
-                    online = online
-                )
+                fullscreenContactId = target.id
             },
             onMessageClick = {
                 quickViewContact = null
@@ -847,14 +853,22 @@ fun OnionContactsScreen(
         )
     }
 
-    fullscreenProfileSpec?.let { spec ->
-        FullscreenProfilePhotoViewer(
-            title = spec.title,
-            subtitle = spec.subtitle,
-            avatarPath = spec.avatarPath,
-            avatarId = spec.avatarId,
-            onDismiss = { fullscreenProfileSpec = null }
-        )
+    fullscreenContactId?.let { fsId ->
+        val fsTarget = contacts.find { it.id == fsId }
+        if (fsTarget == null) {
+            fullscreenContactId = null
+        } else {
+            val canonFs = OnionContactManager.OnionContact.onionHostKey(fsTarget.onionAddress)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(fsTarget.onionAddress) }
+            val online = canonicalConnectedPeers.contains(canonFs)
+            FullscreenProfilePhotoViewer(
+                title = fsTarget.nickname,
+                subtitle = if (online) "Online · End-to-End Encrypted" else "End-to-End Encrypted",
+                avatarPath = fsTarget.avatarPath,
+                avatarId = fsTarget.avatarId,
+                onDismiss = { fullscreenContactId = null }
+            )
+        }
     }
 
     actionSheetContact?.let { selectedTarget ->

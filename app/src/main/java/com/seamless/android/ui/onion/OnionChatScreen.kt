@@ -126,10 +126,12 @@ fun OnionChatScreen(
     val contactManager = remember { OnionContactManager.getInstance(context) }
     val allContacts by contactManager.contactsFlow.collectAsState()
     val liveContact = remember(allContacts, contact) {
-        val targetCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress)
+        val targetHost = OnionContactManager.OnionContact.onionHostKey(contact.onionAddress)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(contact.onionAddress) }
         allContacts.firstOrNull {
-            it.id == contact.id ||
-                (targetCanon.isNotBlank() && OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == targetCanon)
+            val candidateHost = OnionContactManager.OnionContact.onionHostKey(it.onionAddress)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) }
+            it.id == contact.id || (targetHost.isNotBlank() && candidateHost == targetHost)
         } ?: contact
     }
     val serviceState by messagingService.serviceState.collectAsState()
@@ -140,15 +142,29 @@ fun OnionChatScreen(
     val liveCanonicalOnion = remember(liveContact.onionAddress) {
         OnionContactManager.OnionContact.canonicalizeOnionEndpoint(liveContact.onionAddress)
     }
-    val isPeerOnline = remember(connectedPeers, lanPeers, liveCanonicalOnion, liveContact.onionAddress) {
+    val liveHostKey = remember(liveContact.onionAddress) {
+        OnionContactManager.OnionContact.onionHostKey(liveContact.onionAddress)
+            .ifBlank { liveCanonicalOnion }
+    }
+    val isPeerOnline = remember(connectedPeers, lanPeers, liveHostKey, liveCanonicalOnion, liveContact.onionAddress) {
         connectedPeers.any {
-            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == liveCanonicalOnion
+            val h = OnionContactManager.OnionContact.onionHostKey(it)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
+            h == liveHostKey
         } || lanPeers.any {
-            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == liveCanonicalOnion
+            val h = OnionContactManager.OnionContact.onionHostKey(it)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
+            h == liveHostKey
         } || connectedPeers.contains(liveContact.onionAddress) || lanPeers.contains(liveContact.onionAddress)
     }
-    val isPeerTyping = remember(typingPeers, liveCanonicalOnion, liveContact.onionAddress) {
-        typingPeers.contains(liveContact.onionAddress) || typingPeers.contains(liveCanonicalOnion)
+    val isPeerTyping = remember(typingPeers, liveHostKey, liveCanonicalOnion, liveContact.onionAddress) {
+        typingPeers.contains(liveContact.onionAddress) ||
+            typingPeers.contains(liveCanonicalOnion) ||
+            typingPeers.any {
+                val h = OnionContactManager.OnionContact.onionHostKey(it)
+                    .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
+                h == liveHostKey
+            }
     }
     val contactAddressReady = !liveContact.requiresRendezvous()
     val groupMessaging = remember { TorGroupMessaging.getInstance(context) }
@@ -573,7 +589,10 @@ fun OnionChatScreen(
                                 avatarId = liveContact.avatarId,
                                 size = 40.dp,
                                 avatarPath = liveContact.avatarPath,
-                                onClick = { showProfilePhotoViewer = true }
+                                onClick = {
+                                    messagingService.requestPeerProfileIfMissing(liveContact.id, force = true)
+                                    showProfilePhotoViewer = true
+                                }
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(
@@ -583,7 +602,7 @@ fun OnionChatScreen(
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = contact.nickname,
+                                        text = liveContact.nickname,
                                         color = OnionUi.TextPrimary,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 16.sp,

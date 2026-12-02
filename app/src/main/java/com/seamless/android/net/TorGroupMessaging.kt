@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -265,6 +266,9 @@ class TorGroupMessaging private constructor(context: Context) {
     private val _groupAvatarsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
     val groupAvatarsFlow: StateFlow<Map<String, String>> = _groupAvatarsFlow.asStateFlow()
 
+    private val _memberAvatarsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
+    val memberAvatarsFlow: StateFlow<Map<String, String>> = _memberAvatarsFlow.asStateFlow()
+
     private val groupAvatarDir by lazy { File(appContext.filesDir, "tor_group_avatars").apply { mkdirs() } }
 
     /** Group currently on screen; incoming messages for it do not notify. */
@@ -426,6 +430,7 @@ class TorGroupMessaging private constructor(context: Context) {
             val burned = mutableSetOf<String>()
             val shreds = mutableMapOf<String, Set<String>>()
             val avatars = mutableMapOf<String, String>()
+            val memberAvatars = mutableMapOf<String, String>()
             prefs.all.forEach { (key, value) ->
                 when {
                     value == true && key.startsWith("edited:") -> edited.add(key.removePrefix("edited:"))
@@ -438,6 +443,9 @@ class TorGroupMessaging private constructor(context: Context) {
                     value is String && key.startsWith("gavatar:") && File(value).exists() -> {
                         avatars[key.removePrefix("gavatar:")] = value
                     }
+                    value is String && key.startsWith("mavatar:") && File(value).exists() -> {
+                        memberAvatars[key.removePrefix("mavatar:")] = value
+                    }
                 }
             }
             _editedMessageIdsFlow.value = edited
@@ -445,6 +453,7 @@ class TorGroupMessaging private constructor(context: Context) {
             _burnedMessageIdsFlow.value = burned
             _shredReceiptsFlow.value = shreds
             _groupAvatarsFlow.value = avatars
+            _memberAvatarsFlow.value = memberAvatars
         }
     }
 
@@ -617,6 +626,7 @@ class TorGroupMessaging private constructor(context: Context) {
         invitees.forEach { contact ->
             payloads.forEach { part -> queue(contact.onionAddress, part) }
         }
+        ioScope.launch { runCatching { publishMyMemberAvatarToGroups(force = false) } }
         group
     }
 
@@ -1059,6 +1069,105 @@ class TorGroupMessaging private constructor(context: Context) {
                 prefs.edit().putString("gavatar:$groupId", dest.absolutePath).apply()
             }
             _groupAvatarsFlow.update { it + (groupId to dest.absolutePath) }
+        }
+    }
+
+    private fun saveMemberAvatarBytes(
+        memberOnion: String,
+        hash16: String,
+        bytes: ByteArray,
+        avatarStyle: String? = null,
+        nickname: String? = null
+    ) {
+        val hostKey = memberHostKey(memberOnion)
+        if (hostKey.isBlank() || bytes.isEmpty()) return
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth !in 1..1024 || bounds.outHeight !in 1..1024) return
+        val cleanHash = hash16.replace(Regex("[^a-f0-9]"), "").take(16).ifBlank { "av" }
+        val filePrefix = "mbr_${hostKey.take(16)}_"
+        val dest = File(groupAvatarDir, "${filePrefix}${cleanHash}.webp")
+        runCatching {
+            dest.writeBytes(bytes)
+            groupAvatarDir.listFiles()
+                ?.filter { it.name.startsWith(filePrefix) && it.name != dest.name }
+                ?.forEach { it.delete() }
+            synchronized(prefsLock) {
+                prefs.edit().putString("mavatar:$hostKey", dest.absolutePath).apply()
+            }
+            _memberAvatarsFlow.update { it + (hostKey to dest.absolutePath) }
+        }
+        contacts.updateContactProfilePhotoByOnion(
+            onionAddress = memberOnion,
+            avatarBytes = bytes,
+            avatarHash = cleanHash,
+            avatarStyle = avatarStyle,
+            nickname = nickname
+        )
+    }
+
+    suspend fun publishMyMemberAvatarToGroups(force: Boolean = false) = withContext(Dispatchers.IO) {
+        val me = contacts.getMyContactInfo()
+        if (me.requiresRendezvous()) return@withContext
+        val (avatarHash, avatarBytes) = contacts.prepareMyCompactAvatarForSync()
+        if (avatarHash == "none" || avatarBytes == null || avatarBytes.size !in 1..2_400) return@withContext
+
+        val myCanonical = canonical(me.onionAddress)
+        if (myCanonical.isBlank()) return@withContext
+        val b64 = android.util.Base64.encodeToString(avatarBytes, android.util.Base64.NO_WRAP)
+        val groups = runCatching { groupDao.getAllGroups().first() }.getOrDefault(emptyList())
+        for (group in groups) {
+            if (chronoDag.isGroupTombstoned(group.groupId)) continue
+            ensureLocalMembership(group, me)
+            if (!isGroupMember(group.groupId, myCanonical)) continue
+            val sentKey = "my_mavatar:${group.groupId}"
+            val prevSent = synchronized(prefsLock) { prefs.getString(sentKey, null) }
+            if (!force && prevSent == avatarHash) continue
+
+            val eventId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val dagEv: ChronoDagGroupSync.SignedDagEvent
+            synchronized(prefsLock) {
+                dagEv = chronoDag.createAndRecordLocalEvent(
+                    groupId = group.groupId,
+                    privateKeyBytes = localSigningPrivateKey,
+                    eventId = eventId,
+                    type = "member_avatar",
+                    authorCanonicalOnion = myCanonical,
+                    timestamp = now,
+                    payloadJson = gson.toJson(
+                        mapOf(
+                            "avatarHash" to avatarHash,
+                            "avatarBase64" to b64,
+                            "avatarStyle" to me.avatarId,
+                            "nickname" to me.nickname
+                        )
+                    )
+                )
+                persistDagStateLocked()
+                prefs.edit().putString(sentKey, avatarHash).apply()
+            }
+            val payload = encode(
+                WireEvent(
+                    version = VERSION_V2,
+                    type = "member_avatar",
+                    groupId = group.groupId,
+                    eventId = eventId,
+                    epoch = dagEv.epoch,
+                    eventTimestamp = now,
+                    avatarHash = avatarHash,
+                    avatarBase64 = b64,
+                    authorSigningPubKey = localSigningPublicKeyHex,
+                    dagEvent = dagEv,
+                    relayHops = 1
+                )
+            )
+            val myHost = memberHostKey(myCanonical)
+            groupDao.getMembersForGroupNow(group.groupId)
+                .filter { memberHostKey(it.memberOnionAddress) != myHost }
+                .mapNotNull { contacts.getContactByOnion(it.memberOnionAddress) }
+                .filter { it.isEligibleForGroupMessaging() }
+                .forEach { queue(it.onionAddress, payload) }
         }
     }
 
@@ -2422,10 +2531,11 @@ class TorGroupMessaging private constructor(context: Context) {
         "admin_promote" -> handleAdminPromote(sender, event)
         "disappearing" -> handleDisappearingTimer(sender, event)
         "group_avatar" -> handleGroupAvatar(sender, event)
+        "member_avatar" -> handleMemberAvatar(sender, event)
         "sync_offer" -> handleSyncOffer(sender, event)
         "sync_request" -> handleSyncRequest(sender, event)
         "sync_batch" -> handleSyncBatch(sender, event)
-        else -> InboundResult.REJECTED
+        else -> if (isGroupMember(event.groupId, sender.onionAddress)) InboundResult.HANDLED else InboundResult.REJECTED
     }
 
     private suspend fun handleInvitePart(sender: OnionContactManager.OnionContact, event: WireEvent): InboundResult {
@@ -2581,6 +2691,7 @@ class TorGroupMessaging private constructor(context: Context) {
                 dispatchGroupEvent(refreshedSender, bufferedEvent, item.messageId, item.timestamp)
             }
         }
+        ioScope.launch { runCatching { publishMyMemberAvatarToGroups(force = false) } }
         return InboundResult.HANDLED
     }
 
@@ -2867,6 +2978,43 @@ class TorGroupMessaging private constructor(context: Context) {
         return InboundResult.HANDLED
     }
 
+    private suspend fun handleMemberAvatar(sender: OnionContactManager.OnionContact, event: WireEvent): InboundResult {
+        if (!sender.isEligibleForGroupMessaging()) return InboundResult.REJECTED
+        if (groupDao.getGroup(event.groupId) == null || !isGroupMember(event.groupId, sender.onionAddress)) {
+            return InboundResult.REJECTED
+        }
+        val b64 = event.avatarBase64?.takeIf { it.isNotBlank() } ?: return InboundResult.REJECTED
+        val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+            ?.takeIf { it.size in 1..2_400 } ?: return InboundResult.REJECTED
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth !in 1..1024 || bounds.outHeight !in 1..1024) return InboundResult.REJECTED
+
+        val senderCanon = canonical(sender.onionAddress)
+        var newlyAccepted = false
+        event.dagEvent?.let { dagEv ->
+            if (dagEv.groupId != event.groupId || memberHostKey(dagEv.authorOnion) != memberHostKey(senderCanon)) {
+                return InboundResult.REJECTED
+            }
+            synchronized(prefsLock) {
+                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
+                persistDagStateLocked()
+            }
+        }
+        val hash16 = event.avatarHash?.takeIf { it.isNotBlank() } ?: "av"
+        saveMemberAvatarBytes(
+            memberOnion = sender.onionAddress,
+            hash16 = hash16,
+            bytes = bytes,
+            avatarStyle = sender.avatarId,
+            nickname = sender.nickname
+        )
+        if (newlyAccepted) {
+            maybeGossipSignedGroupEvent(senderCanon, event.groupId, event.dagEvent, event.relayHops)
+        }
+        return InboundResult.HANDLED
+    }
+
     private suspend fun handleGroupDelete(sender: OnionContactManager.OnionContact, event: WireEvent): InboundResult {
         if (!sender.isEligibleForGroupMessaging()) return InboundResult.REJECTED
         val targetId = event.targetMessageId?.takeIf { isUuid(it) } ?: return InboundResult.REJECTED
@@ -3135,6 +3283,7 @@ class TorGroupMessaging private constructor(context: Context) {
         val peerCanon = canonical(peerOnion)
         val contact = contacts.getContactByOnion(peerCanon) ?: return
         if (!contact.isEligibleForGroupMessaging()) return
+        runCatching { publishMyMemberAvatarToGroups(force = false) }
         val groups = runCatching { groupDao.getAllGroups().first() }.getOrDefault(emptyList())
         val now = System.currentTimeMillis()
         for (group in groups) {
@@ -3328,6 +3477,16 @@ class TorGroupMessaging private constructor(context: Context) {
                     saveGroupAvatarBytes(group.groupId, hash16, bytes)
                 }
             }
+            "member_avatar" -> {
+                val hash16 = json.optString("avatarHash", "av").takeIf { it.isNotBlank() } ?: "av"
+                val b64 = json.optString("avatarBase64")
+                val style = json.optString("avatarStyle").takeIf { it.isNotBlank() }
+                val nick = json.optString("nickname").takeIf { it.isNotBlank() }
+                val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+                if (bytes != null && bytes.size in 1..2_400) {
+                    saveMemberAvatarBytes(authorCanon, hash16, bytes, style, nick)
+                }
+            }
             "shred_receipt" -> {
                 val targetId = json.optString("targetMessageId").takeIf { isUuid(it) } ?: return
                 recordShredReceipt(targetId, authorCanon)
@@ -3468,8 +3627,10 @@ class TorGroupMessaging private constructor(context: Context) {
 
     private suspend fun isGroupMember(groupId: String, onionAddress: String): Boolean {
         val expected = canonical(onionAddress)
+        val expectedHost = memberHostKey(onionAddress)
         return groupDao.getMembersForGroupNow(groupId).any { member ->
-            canonical(member.memberOnionAddress) == expected
+            canonical(member.memberOnionAddress) == expected ||
+                (expectedHost.isNotBlank() && memberHostKey(member.memberOnionAddress) == expectedHost)
         }
     }
 
@@ -3502,6 +3663,11 @@ class TorGroupMessaging private constructor(context: Context) {
     private fun canonical(endpoint: String): String =
         OnionContactManager.OnionContact.canonicalizeOnionEndpoint(endpoint).ifBlank {
             endpoint.trim().lowercase()
+        }
+
+    private fun memberHostKey(endpoint: String): String =
+        OnionContactManager.OnionContact.onionHostKey(endpoint).ifBlank {
+            canonical(endpoint)
         }
 
     private fun formatTimerLabel(ttlMs: Long): String = when (ttlMs) {
@@ -3544,9 +3710,13 @@ class TorGroupMessaging private constructor(context: Context) {
         val saved = contacts.getContactByOnion(member.onionAddress) ?: return
         ioScope.launch {
             runCatching {
-                TorMessagingService.getInstance(appContext).registerContactMailboxForPolling(saved)
+                val svc = TorMessagingService.getInstance(appContext)
+                svc.registerContactMailboxForPolling(saved)
                 if (!wasKnown) {
-                    TorMessagingService.getInstance(appContext).refreshPeerConnection(saved.id)
+                    svc.refreshPeerConnection(saved.id)
+                }
+                if (saved.avatarPath.isNullOrBlank() || !File(saved.avatarPath).exists()) {
+                    svc.requestPeerProfileIfMissing(saved.id)
                 }
             }
         }

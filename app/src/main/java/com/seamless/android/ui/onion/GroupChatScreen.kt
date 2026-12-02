@@ -192,11 +192,25 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
     val groupAdminsMap by groupService.groupAdminsFlow.collectAsState()
     val disappearingTtls by groupService.disappearingTtlFlow.collectAsState()
     val groupAvatars by groupService.groupAvatarsFlow.collectAsState()
+    val memberAvatars by groupService.memberAvatarsFlow.collectAsState()
     val allContacts by contactManager.contactsFlow.collectAsState()
-    val contactsByCanonical = remember(allContacts) {
+    val contactsByHost = remember(allContacts) {
         allContacts.associateBy {
-            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress)
+            OnionContactManager.OnionContact.onionHostKey(it.onionAddress)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) }
         }
+    }
+    val connectedPeerHosts = remember(connectedPeers) {
+        connectedPeers.map {
+            OnionContactManager.OnionContact.onionHostKey(it)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
+        }.toSet()
+    }
+    fun resolveMemberAvatarPath(onionAddress: String): String? {
+        val hostKey = OnionContactManager.OnionContact.onionHostKey(onionAddress)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(onionAddress) }
+        val contactPath = contactsByHost[hostKey]?.avatarPath?.takeIf { File(it).exists() }
+        return contactPath ?: memberAvatars[hostKey]?.takeIf { File(it).exists() }
     }
 
     val listState = rememberLazyListState()
@@ -209,10 +223,8 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
     var forwardingMessage by remember(group.groupId) { mutableStateOf<GroupMessageEntity?>(null) }
     var fullscreenPhotoPath by remember(group.groupId) { mutableStateOf<String?>(null) }
     var showGroupPhotoViewer by remember(group.groupId) { mutableStateOf(false) }
-    var quickViewSender by remember(group.groupId) {
-        mutableStateOf<Pair<ProfilePreviewSpec, OnionContactManager.OnionContact?>?>(null)
-    }
-    var fullscreenSenderSpec by remember(group.groupId) { mutableStateOf<ProfilePreviewSpec?>(null) }
+    var quickViewSenderTarget by remember(group.groupId) { mutableStateOf<Pair<String, String>?>(null) }
+    var fullscreenSenderTarget by remember(group.groupId) { mutableStateOf<Pair<String, String>?>(null) }
     var isSendingMedia by remember(group.groupId) { mutableStateOf(false) }
     var emojiEffectText by remember(group.groupId) { mutableStateOf("") }
     var emojiEffectToken by remember(group.groupId) { mutableIntStateOf(0) }
@@ -435,14 +447,22 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
         groupService.purgeExpiredMessages(group.groupId)
     }
 
-    // Warm up peer circuits when opening the group chat
+    // Warm up peer circuits & sync member profile photos when opening the group chat
     LaunchedEffect(group.groupId, members.size) {
+        launch(Dispatchers.IO) {
+            runCatching { groupService.publishMyMemberAvatarToGroups(force = false) }
+        }
+        val myHost = OnionContactManager.OnionContact.onionHostKey(myCanonicalOnion).ifBlank { myCanonicalOnion }
         members.forEach { member ->
-            val memberOnion = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(member.memberOnionAddress)
-            if (memberOnion != myCanonicalOnion) {
+            val memberHost = OnionContactManager.OnionContact.onionHostKey(member.memberOnionAddress)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(member.memberOnionAddress) }
+            if (memberHost != myHost) {
                 contactManager.getContactByOnion(member.memberOnionAddress)?.let { contact ->
                     launch(Dispatchers.IO) {
                         runCatching { messagingService.refreshPeerConnection(contact.id) }
+                    }
+                    if (contact.avatarPath.isNullOrBlank() || !File(contact.avatarPath).exists()) {
+                        messagingService.requestPeerProfileIfMissing(contact.id)
                     }
                 }
             }
@@ -511,8 +531,8 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
 
     androidx.activity.compose.BackHandler {
         when {
-            fullscreenSenderSpec != null -> fullscreenSenderSpec = null
-            quickViewSender != null -> quickViewSender = null
+            fullscreenSenderTarget != null -> fullscreenSenderTarget = null
+            quickViewSenderTarget != null -> quickViewSenderTarget = null
             showGroupPhotoViewer -> showGroupPhotoViewer = false
             forwardingMessage != null -> forwardingMessage = null
             activeVideoTarget != null -> activeVideoTarget = null
@@ -840,8 +860,10 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                                         Spacer(Modifier.height(6.dp))
                                     }
                                     val cleanMsgBody = TorGroupMessaging.parseMessageContent(message.text).body
-                                    val senderCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(message.senderOnionAddress)
-                                    val senderContact = if (message.isFromMe) null else contactsByCanonical[senderCanon]
+                                    val senderHostKey = OnionContactManager.OnionContact.onionHostKey(message.senderOnionAddress)
+                                        .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(message.senderOnionAddress) }
+                                    val senderContact = if (message.isFromMe) null else contactsByHost[senderHostKey]
+                                    val senderAvatarPath = if (message.isFromMe) null else resolveMemberAvatarPath(message.senderOnionAddress)
                                     GroupMessageBubble(
                                         message = message,
                                         showName = showName,
@@ -857,17 +879,10 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                                         transferProgress = attachmentProgressMap[message.id],
                                         reactions = reactionsMap[message.id].orEmpty(),
                                         senderContact = senderContact,
+                                        senderAvatarPath = senderAvatarPath,
                                         onSenderAvatarClick = {
-                                            val senderOnline = senderContact != null && connectedPeers.any {
-                                                OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == senderCanon
-                                            }
-                                            quickViewSender = ProfilePreviewSpec(
-                                                title = senderContact?.nickname ?: message.senderNickname,
-                                                subtitle = if (senderOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
-                                                avatarPath = senderContact?.avatarPath,
-                                                avatarId = senderContact?.avatarId ?: "aurora",
-                                                online = senderOnline
-                                            ) to senderContact
+                                            senderContact?.let { messagingService.requestPeerProfileIfMissing(it.id, force = true) }
+                                            quickViewSenderTarget = message.senderOnionAddress to message.senderNickname
                                         },
                                         onSwipeToReply = { replyingTo = message },
                                         onLongPress = { actionTargetMessage = message },
@@ -1178,17 +1193,28 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
         )
     }
 
-    quickViewSender?.let { (spec, senderContact) ->
+    quickViewSenderTarget?.let { (senderOnion, fallbackNick) ->
+        val hostKey = OnionContactManager.OnionContact.onionHostKey(senderOnion)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(senderOnion) }
+        val senderContact = contactsByHost[hostKey]
+        val senderOnline = hostKey in connectedPeerHosts
+        val liveSpec = ProfilePreviewSpec(
+            title = senderContact?.nickname ?: fallbackNick,
+            subtitle = if (senderOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
+            avatarPath = resolveMemberAvatarPath(senderOnion),
+            avatarId = senderContact?.avatarId ?: "aurora",
+            online = senderOnline
+        )
         WhatsAppProfileQuickDialog(
-            spec = spec,
-            onDismiss = { quickViewSender = null },
+            spec = liveSpec,
+            onDismiss = { quickViewSenderTarget = null },
             onExpandFullscreen = {
-                quickViewSender = null
-                fullscreenSenderSpec = spec
+                quickViewSenderTarget = null
+                fullscreenSenderTarget = senderOnion to fallbackNick
             },
-            onMessageClick = { quickViewSender = null },
+            onMessageClick = { quickViewSenderTarget = null },
             onVoiceCallClick = {
-                quickViewSender = null
+                quickViewSenderTarget = null
                 if (senderContact != null) {
                     com.seamless.android.call.SeamlessCallManager.getInstance(context)
                         .startOutgoingCall(senderContact, isVideoCall = false)
@@ -1197,7 +1223,7 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
                 }
             },
             onVideoCallClick = {
-                quickViewSender = null
+                quickViewSenderTarget = null
                 if (senderContact != null) {
                     com.seamless.android.call.SeamlessCallManager.getInstance(context)
                         .startOutgoingCall(senderContact, isVideoCall = true)
@@ -1208,13 +1234,17 @@ fun GroupChatScreen(group: PrivateGroupEntity, onNavigateBack: () -> Unit) {
         )
     }
 
-    fullscreenSenderSpec?.let { spec ->
+    fullscreenSenderTarget?.let { (senderOnion, fallbackNick) ->
+        val hostKey = OnionContactManager.OnionContact.onionHostKey(senderOnion)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(senderOnion) }
+        val senderContact = contactsByHost[hostKey]
+        val senderOnline = hostKey in connectedPeerHosts
         FullscreenProfilePhotoViewer(
-            title = spec.title,
-            subtitle = spec.subtitle,
-            avatarPath = spec.avatarPath,
-            avatarId = spec.avatarId,
-            onDismiss = { fullscreenSenderSpec = null }
+            title = senderContact?.nickname ?: fallbackNick,
+            subtitle = if (senderOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
+            avatarPath = resolveMemberAvatarPath(senderOnion),
+            avatarId = senderContact?.avatarId ?: "aurora",
+            onDismiss = { fullscreenSenderTarget = null }
         )
     }
 
@@ -1438,6 +1468,7 @@ private fun GroupMessageBubble(
     transferProgress: TorAttachmentTransfer.TransferProgress? = null,
     reactions: Map<String, String>,
     senderContact: OnionContactManager.OnionContact? = null,
+    senderAvatarPath: String? = null,
     onSenderAvatarClick: () -> Unit = {},
     onSwipeToReply: () -> Unit = {},
     onLongPress: () -> Unit,
@@ -1608,7 +1639,7 @@ private fun GroupMessageBubble(
                                 online = false,
                                 avatarId = senderContact?.avatarId ?: "aurora",
                                 size = 22.dp,
-                                avatarPath = senderContact?.avatarPath
+                                avatarPath = senderAvatarPath ?: senderContact?.avatarPath
                             )
                             Spacer(Modifier.width(7.dp))
                             Text(
@@ -2033,12 +2064,34 @@ private fun GroupInfoSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val service = remember { TorGroupMessaging.getInstance(context) }
+    val messagingService = remember { TorMessagingService.getInstance(context) }
     val groupAvatars by service.groupAvatarsFlow.collectAsState()
+    val memberAvatars by service.memberAvatarsFlow.collectAsState()
     val contactManager = remember { OnionContactManager.getInstance(context) }
     val allContacts by contactManager.contactsFlow.collectAsState()
     val myContact = remember(allContacts) { contactManager.getMyContactInfo() }
     val myOnion = remember(myContact) {
-        OnionContactManager.OnionContact.canonicalizeOnionEndpoint(myContact.onionAddress)
+        OnionContactManager.OnionContact.onionHostKey(myContact.onionAddress)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(myContact.onionAddress) }
+    }
+    val contactsByHost = remember(allContacts) {
+        allContacts.associateBy {
+            OnionContactManager.OnionContact.onionHostKey(it.onionAddress)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) }
+        }
+    }
+    val connectedPeerHosts = remember(connectedPeers) {
+        connectedPeers.map {
+            OnionContactManager.OnionContact.onionHostKey(it)
+                .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
+        }.toSet()
+    }
+    fun resolveInfoMemberAvatar(memberOnion: String, isMe: Boolean): String? {
+        if (isMe) return myContact.avatarPath
+        val host = OnionContactManager.OnionContact.onionHostKey(memberOnion)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(memberOnion) }
+        val contactPath = contactsByHost[host]?.avatarPath?.takeIf { File(it).exists() }
+        return contactPath ?: memberAvatars[host]?.takeIf { File(it).exists() }
     }
 
     var showAdd by remember { mutableStateOf(false) }
@@ -2047,10 +2100,8 @@ private fun GroupInfoSheet(
     var showLeave by remember { mutableStateOf(false) }
     var showGroupAvatarFullscreen by remember { mutableStateOf(false) }
     var memberToRemove by remember { mutableStateOf<GroupMemberEntity?>(null) }
-    var quickMemberTarget by remember {
-        mutableStateOf<Pair<ProfilePreviewSpec, OnionContactManager.OnionContact?>?>(null)
-    }
-    var viewingMemberProfile by remember { mutableStateOf<ProfilePreviewSpec?>(null) }
+    var quickMemberTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var viewingMemberTarget by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var renameText by remember(group.name) { mutableStateOf(group.name) }
 
@@ -2158,68 +2209,41 @@ private fun GroupInfoSheet(
                 items(sortedMembers.size, key = { sortedMembers[it].memberOnionAddress }) { idx ->
                     val member = sortedMembers[idx]
                     val canonicalMember = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(member.memberOnionAddress)
-                    val isMe = canonicalMember == myOnion
-                    val isCreator = canonicalMember == creatorCanon
+                    val memberHost = OnionContactManager.OnionContact.onionHostKey(member.memberOnionAddress)
+                        .ifBlank { canonicalMember }
+                    val isMe = memberHost == myOnion
+                    val isCreator = canonicalMember == creatorCanon || memberHost == OnionContactManager.OnionContact.onionHostKey(creatorCanon)
                     val isMemberAdmin = isCreator || canonicalMember in adminsSet
-                    val isOnline = isMe || connectedPeers.any {
-                        OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) == canonicalMember
-                    }
-                    val memberContact = if (isMe) {
-                        myContact
-                    } else {
-                        allContacts.firstOrNull {
-                            OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it.onionAddress) == canonicalMember
-                        }
-                    }
+                    val isOnline = isMe || memberHost in connectedPeerHosts
+                    val memberContact = if (isMe) myContact else contactsByHost[memberHost]
+                    val memberAvatarPath = resolveInfoMemberAvatar(member.memberOnionAddress, isMe)
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .clickable {
                                 if (!isMe) {
-                                    quickMemberTarget = ProfilePreviewSpec(
-                                        title = member.memberNickname,
-                                        subtitle = if (isOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
-                                        avatarPath = memberContact?.avatarPath,
-                                        avatarId = memberContact?.avatarId ?: "aurora",
-                                        online = isOnline
-                                    ) to memberContact
+                                    memberContact?.let { messagingService.requestPeerProfileIfMissing(it.id, force = true) }
+                                    quickMemberTarget = member.memberOnionAddress to (memberContact?.nickname ?: member.memberNickname)
                                 } else {
-                                    viewingMemberProfile = ProfilePreviewSpec(
-                                        title = "${member.memberNickname} (you)",
-                                        subtitle = "Your Tor Profile",
-                                        avatarPath = memberContact?.avatarPath,
-                                        avatarId = memberContact?.avatarId ?: "aurora",
-                                        online = true
-                                    )
+                                    viewingMemberTarget = Triple(member.memberOnionAddress, "${member.memberNickname} (you)", true)
                                 }
                             }
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OnionAvatar(
-                            label = member.memberNickname,
+                            label = memberContact?.nickname ?: member.memberNickname,
                             online = isOnline,
                             avatarId = memberContact?.avatarId ?: "aurora",
                             size = 42.dp,
-                            avatarPath = memberContact?.avatarPath,
+                            avatarPath = memberAvatarPath,
                             onClick = {
                                 if (!isMe) {
-                                    quickMemberTarget = ProfilePreviewSpec(
-                                        title = member.memberNickname,
-                                        subtitle = if (isOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
-                                        avatarPath = memberContact?.avatarPath,
-                                        avatarId = memberContact?.avatarId ?: "aurora",
-                                        online = isOnline
-                                    ) to memberContact
+                                    memberContact?.let { messagingService.requestPeerProfileIfMissing(it.id, force = true) }
+                                    quickMemberTarget = member.memberOnionAddress to (memberContact?.nickname ?: member.memberNickname)
                                 } else {
-                                    viewingMemberProfile = ProfilePreviewSpec(
-                                        title = "${member.memberNickname} (you)",
-                                        subtitle = "Your Tor Profile",
-                                        avatarPath = memberContact?.avatarPath,
-                                        avatarId = memberContact?.avatarId ?: "aurora",
-                                        online = true
-                                    )
+                                    viewingMemberTarget = Triple(member.memberOnionAddress, "${member.memberNickname} (you)", true)
                                 }
                             }
                         )
@@ -2318,13 +2342,24 @@ private fun GroupInfoSheet(
         }
     }
 
-    quickMemberTarget?.let { (spec, memberContact) ->
+    quickMemberTarget?.let { (memberOnion, fallbackNick) ->
+        val host = OnionContactManager.OnionContact.onionHostKey(memberOnion)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(memberOnion) }
+        val memberContact = contactsByHost[host]
+        val isOnline = host in connectedPeerHosts
+        val liveSpec = ProfilePreviewSpec(
+            title = memberContact?.nickname ?: fallbackNick,
+            subtitle = if (isOnline) "Online · Group Member" else "Group Member · End-to-End Encrypted",
+            avatarPath = resolveInfoMemberAvatar(memberOnion, isMe = false),
+            avatarId = memberContact?.avatarId ?: "aurora",
+            online = isOnline
+        )
         WhatsAppProfileQuickDialog(
-            spec = spec,
+            spec = liveSpec,
             onDismiss = { quickMemberTarget = null },
             onExpandFullscreen = {
                 quickMemberTarget = null
-                viewingMemberProfile = spec
+                viewingMemberTarget = Triple(memberOnion, liveSpec.title, false)
             },
             onMessageClick = { quickMemberTarget = null },
             onVoiceCallClick = {
@@ -2358,13 +2393,21 @@ private fun GroupInfoSheet(
         )
     }
 
-    viewingMemberProfile?.let { spec ->
+    viewingMemberTarget?.let { (memberOnion, fallbackTitle, isMe) ->
+        val host = OnionContactManager.OnionContact.onionHostKey(memberOnion)
+            .ifBlank { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(memberOnion) }
+        val memberContact = if (isMe) myContact else contactsByHost[host]
+        val isOnline = isMe || host in connectedPeerHosts
         FullscreenProfilePhotoViewer(
-            title = spec.title,
-            subtitle = spec.subtitle,
-            avatarPath = spec.avatarPath,
-            avatarId = spec.avatarId,
-            onDismiss = { viewingMemberProfile = null }
+            title = if (isMe) fallbackTitle else (memberContact?.nickname ?: fallbackTitle),
+            subtitle = when {
+                isMe -> "Your Tor Profile"
+                isOnline -> "Online · Group Member"
+                else -> "Group Member · End-to-End Encrypted"
+            },
+            avatarPath = resolveInfoMemberAvatar(memberOnion, isMe = isMe),
+            avatarId = memberContact?.avatarId ?: "aurora",
+            onDismiss = { viewingMemberTarget = null }
         )
     }
 

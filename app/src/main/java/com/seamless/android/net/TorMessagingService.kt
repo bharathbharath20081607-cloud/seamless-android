@@ -449,6 +449,16 @@ class TorMessagingService private constructor(private val context: Context) {
         OnionContactManager.OnionContact.canonicalizeOnionEndpoint(peerOnion)
             .ifBlank { peerOnion.trim().lowercase() }
 
+    private fun peerHostKey(peerOnion: String): String =
+        OnionContactManager.OnionContact.onionHostKey(peerOnion)
+            .ifBlank { canonicalPeerKey(peerOnion) }
+
+    private fun sameOnionPeer(a: String, b: String): Boolean {
+        val ha = OnionContactManager.OnionContact.onionHostKey(a)
+        val hb = OnionContactManager.OnionContact.onionHostKey(b)
+        return if (ha.isNotBlank() && hb.isNotBlank()) ha == hb else a.equals(b, ignoreCase = true)
+    }
+
     private fun fastHexEncode(bytes: ByteArray): String {
         val hexChars = "0123456789abcdef"
         val chars = CharArray(bytes.size * 2)
@@ -577,11 +587,14 @@ class TorMessagingService private constructor(private val context: Context) {
         clearConversationCompletely(contactId)
         contact?.onionAddress?.let { onion ->
             val canon = canonicalPeerKey(onion)
+            val hostKey = peerHostKey(onion)
             messageQueue.clearForRecipient(canon)
             synchronized(directRichLock) {
                 directRichPrefs.edit()
                     .remove("prof_sent:$canon")
                     .remove("prof_hd_sent:$canon")
+                    .remove("prof_sent_v2:$hostKey")
+                    .remove("prof_hd_sent_v2:$hostKey")
                     .remove("ttl:$contactId")
                     .apply()
             }
@@ -706,6 +719,10 @@ class TorMessagingService private constructor(private val context: Context) {
             
             _serviceState.value = ServiceState.RUNNING
             prewarmActiveContacts()
+            scope.launch(Dispatchers.IO) {
+                delay(2_000L)
+                syncMissingProfilesNow()
+            }
             Log.i(TAG, "✅ TorMessagingService started successfully")
             
         } catch (e: Exception) {
@@ -749,7 +766,7 @@ class TorMessagingService private constructor(private val context: Context) {
         }
     }
 
-    suspend fun broadcastMyProfileAvatarNow() {
+    suspend fun broadcastMyProfileAvatarNow(force: Boolean = true) {
         contactManager.getAllContacts()
             .asSequence()
             .filter { !it.requiresRendezvous() }
@@ -758,8 +775,29 @@ class TorMessagingService private constructor(private val context: Context) {
                     it.effectiveTrustState() != TorContactTrustState.KEY_CHANGED
             }
             .forEach { contact ->
-                maybeSyncProfileToPeer(contact.onionAddress, forceIfChanged = true)
+                maybeSyncProfileToPeer(contact.onionAddress, forceIfChanged = force)
             }
+        runCatching { groupMessaging.publishMyMemberAvatarToGroups(force = force) }
+    }
+
+    fun syncMissingProfilesNow() {
+        if (_serviceState.value != ServiceState.RUNNING) return
+        scope.launch(Dispatchers.IO) {
+            val contacts = contactManager.getAllContacts()
+                .filter { !it.requiresRendezvous() }
+                .filter {
+                    it.effectiveTrustState() != TorContactTrustState.BLOCKED &&
+                        it.effectiveTrustState() != TorContactTrustState.KEY_CHANGED
+                }
+            for (contact in contacts) {
+                maybeSyncProfileToPeer(contact.onionAddress, forceIfChanged = false)
+                val missingPhoto = contact.avatarPath.isNullOrBlank() || !java.io.File(contact.avatarPath).exists()
+                if (missingPhoto) {
+                    requestPeerProfileIfMissing(contact.id, force = false)
+                }
+            }
+            runCatching { groupMessaging.publishMyMemberAvatarToGroups(force = false) }
+        }
     }
 
     private fun isSilentProfileAvatar(fileName: String): Boolean =
@@ -775,25 +813,32 @@ class TorMessagingService private constructor(private val context: Context) {
         ) {
             return
         }
+        val targetEndpoint = canonicalPeerKey(contact.onionAddress).ifBlank { canonical }
+        val hostKey = peerHostKey(targetEndpoint)
         val now = System.currentTimeMillis()
-        val lastTry = inFlightProfileSyncAt[canonical] ?: 0L
+        val lastTry = inFlightProfileSyncAt[hostKey] ?: 0L
         if (!forceIfChanged && now - lastTry < 15_000L) return
-        inFlightProfileSyncAt[canonical] = now
-        scope.launch {
+        inFlightProfileSyncAt[hostKey] = now
+        scope.launch(Dispatchers.IO) {
             runCatching {
                 val myInfo = contactManager.getMyContactInfo()
                 val (avatarHash, avatarBytes) = contactManager.prepareMyCompactAvatarForSync()
                 val fingerprint = "$avatarHash|${myInfo.avatarId}|${myInfo.nickname}"
                 val prevSent = synchronized(directRichLock) {
-                    directRichPrefs.getString("prof_sent:$canonical", null)
+                    directRichPrefs.getString("prof_sent_v2:$hostKey", null)
                 }
                 if (avatarHash == "none") {
                     synchronized(directRichLock) {
-                        directRichPrefs.edit().remove("prof_hd_sent:$canonical").apply()
+                        directRichPrefs.edit().remove("prof_hd_sent_v2:$hostKey").apply()
                     }
                 }
                 val hasCustomNickname = myInfo.nickname.isNotBlank() && myInfo.nickname != "Anonymous"
-                if (prevSent != fingerprint && (forceIfChanged || avatarHash != "none" || prevSent != null || hasCustomNickname)) {
+                val shouldSendTier1 = if (forceIfChanged) {
+                    avatarHash != "none" || prevSent != null || hasCustomNickname
+                } else {
+                    prevSent != fingerprint && (avatarHash != "none" || prevSent != null || hasCustomNickname)
+                }
+                if (shouldSendTier1) {
                     val wireText = TorRichChatCodec.encodeProfileSync(
                         TorRichChatCodec.ProfileSyncPayload(
                             avatarHash = avatarHash,
@@ -802,14 +847,14 @@ class TorMessagingService private constructor(private val context: Context) {
                             avatarBytes = avatarBytes
                         )
                     )
-                    val res = sendMessageToOnion(canonical, wireText, completesUiMessage = false)
+                    val res = sendMessageToOnion(targetEndpoint, wireText, completesUiMessage = false)
                     res.getOrNull()?.let { queuedId ->
-                        pendingProfileTier1Acks[queuedId] = canonical to fingerprint
+                        pendingProfileTier1Acks[queuedId] = hostKey to fingerprint
                     }
                 }
                 if (avatarHash != "none") {
                     val prevHdSent = synchronized(directRichLock) {
-                        directRichPrefs.getString("prof_hd_sent:$canonical", null)
+                        directRichPrefs.getString("prof_hd_sent_v2:$hostKey", null)
                     }
                     if (forceIfChanged || prevHdSent != avatarHash) {
                         val hdFile = contactManager.prepareMyHdAvatarFile(avatarHash)
@@ -822,7 +867,7 @@ class TorMessagingService private constructor(private val context: Context) {
                                 keepSourceFile = true
                             )
                             hdRes.getOrNull()?.takeIf { it.isNotBlank() }?.let { finalChunkId ->
-                                pendingProfileHdAcks[finalChunkId] = canonical to avatarHash
+                                pendingProfileHdAcks[finalChunkId] = hostKey to avatarHash
                             }
                         }
                     }
@@ -844,11 +889,12 @@ class TorMessagingService private constructor(private val context: Context) {
         if (hasLocalPhoto && !force) return
         val canonical = canonicalPeerKey(contact.onionAddress)
         if (!OnionContactManager.OnionContact.isValidOnionEndpoint(canonical)) return
+        val hostKey = peerHostKey(canonical)
         val now = System.currentTimeMillis()
-        val prevReq = lastProfileRequestAt[canonical] ?: 0L
+        val prevReq = lastProfileRequestAt[hostKey] ?: 0L
         if (!force && now - prevReq < 25_000L) return
-        lastProfileRequestAt[canonical] = now
-        scope.launch {
+        lastProfileRequestAt[hostKey] = now
+        scope.launch(Dispatchers.IO) {
             val ctrl = TorRichChatCodec.encodeDirectControl(
                 TorRichChatCodec.DirectControlEvent(
                     action = "profile_request",
@@ -2358,7 +2404,7 @@ class TorMessagingService private constructor(private val context: Context) {
                                 .canonicalizeOnionEndpoint(existingContact.onionAddress)
                             if (isPlaceholder) {
                                 peerOnion = pinnedOnion
-                            } else if (!peerOnion.equals(pinnedOnion, ignoreCase = true)) {
+                            } else if (!sameOnionPeer(peerOnion, pinnedOnion)) {
                                 Log.w(TAG, "Blocked unauthenticated CONTACT_EXCHANGE route hijack for ${existingContact.nickname}")
                                 socket.close()
                                 return
@@ -2678,6 +2724,20 @@ class TorMessagingService private constructor(private val context: Context) {
 
                     reconnectKnownContacts()
                     purgeAllExpiredDirectMessages()
+                    for (peer in verifiedPeers) {
+                        val contact = contactManager.getContactByOnion(peer) ?: continue
+                        val missingPhoto = contact.avatarPath.isNullOrBlank() || !java.io.File(contact.avatarPath).exists()
+                        if (missingPhoto) {
+                            requestPeerProfileIfMissing(contact.id)
+                        }
+                        val hostKey = peerHostKey(contact.onionAddress)
+                        val prevProf = synchronized(directRichLock) {
+                            directRichPrefs.getString("prof_sent_v2:$hostKey", null)
+                        }
+                        if (prevProf == null) {
+                            maybeSyncProfileToPeer(contact.onionAddress)
+                        }
+                    }
                 } catch (e: Exception) {
                     Log.e(TAG, "Error in heartbeat loop: ${e.message}")
                 }
@@ -3339,7 +3399,7 @@ class TorMessagingService private constructor(private val context: Context) {
                         ?.let { contactManager.getContactByPublicKey(it)?.onionAddress }
                         ?: senderOnion
                     val transportContact = contactManager.getContactByOnion(senderOnion)
-                    if (transportContact != null && !transportContact.onionAddress.equals(canonicalSender, ignoreCase = true)) {
+                    if (transportContact != null && !sameOnionPeer(transportContact.onionAddress, canonicalSender)) {
                         Log.w(TAG, "Rejected FILE_META with mismatched sender from ${redactEndpoint(senderOnion)}")
                         deduplicator.forget(frame.messageId)
                         return false
@@ -3351,7 +3411,7 @@ class TorMessagingService private constructor(private val context: Context) {
                         ?.let { contactManager.getContactByPublicKey(it)?.onionAddress }
                         ?: senderOnion
                     val transportContact = contactManager.getContactByOnion(senderOnion)
-                    if (transportContact != null && !transportContact.onionAddress.equals(canonicalSender, ignoreCase = true)) {
+                    if (transportContact != null && !sameOnionPeer(transportContact.onionAddress, canonicalSender)) {
                         Log.w(TAG, "Rejected FILE_CHUNK with mismatched sender from ${redactEndpoint(senderOnion)}")
                         deduplicator.forget(frame.messageId)
                         return false
@@ -3363,7 +3423,7 @@ class TorMessagingService private constructor(private val context: Context) {
                         ?.let { contactManager.getContactByPublicKey(it)?.onionAddress }
                         ?: senderOnion
                     val transportContact = contactManager.getContactByOnion(senderOnion)
-                    if (transportContact != null && !transportContact.onionAddress.equals(canonicalSender, ignoreCase = true)) {
+                    if (transportContact != null && !sameOnionPeer(transportContact.onionAddress, canonicalSender)) {
                         Log.w(TAG, "Rejected FILE_PARITY with mismatched sender from ${redactEndpoint(senderOnion)}")
                         deduplicator.forget(frame.messageId)
                         return false
@@ -3763,14 +3823,18 @@ class TorMessagingService private constructor(private val context: Context) {
                 _contactDisappearingTtls.update { cur -> if (ttlMs > 0L) cur + (contact.id to ttlMs) else cur - contact.id }
             }
             "profile_request" -> {
+                val hostKey = peerHostKey(contact.onionAddress)
                 synchronized(directRichLock) {
                     directRichPrefs.edit()
                         .remove("prof_sent:$actorKey")
                         .remove("prof_hd_sent:$actorKey")
+                        .remove("prof_sent_v2:$hostKey")
+                        .remove("prof_hd_sent_v2:$hostKey")
                         .apply()
                 }
+                inFlightProfileSyncAt.remove(hostKey)
                 inFlightProfileSyncAt.remove(actorKey)
-                maybeSyncProfileToPeer(actorKey, forceIfChanged = true)
+                maybeSyncProfileToPeer(contact.onionAddress, forceIfChanged = true)
             }
         }
     }
@@ -4259,14 +4323,19 @@ class TorMessagingService private constructor(private val context: Context) {
         syncEngine.markMessageDelivered(ackedKey)
         wakeQueueDispatcher()
 
-        pendingProfileTier1Acks.remove(ackedKey)?.let { (peerCanon, fp) ->
+        pendingProfileTier1Acks.remove(ackedKey)?.let { (hostKey, fp) ->
             synchronized(directRichLock) {
-                directRichPrefs.edit().putString("prof_sent:$peerCanon", fp).apply()
+                directRichPrefs.edit().putString("prof_sent_v2:$hostKey", fp).apply()
             }
         }
-        pendingProfileHdAcks.remove(ackedKey)?.let { (peerCanon, hdHash) ->
+        val hdAck = pendingProfileHdAcks.remove(ackedKey)
+        hdAck?.let { (hostKey, hdHash) ->
             synchronized(directRichLock) {
-                directRichPrefs.edit().putString("prof_hd_sent:$peerCanon", hdHash).apply()
+                directRichPrefs.edit().putString("prof_hd_sent_v2:$hostKey", hdHash).apply()
+            }
+            if (queuedMessage != null) {
+                queuedMessage.lazyFileSpec?.sourcePath?.let { attachmentTransfer.closeOutgoingReadHandle(it) }
+                messageQueue.markAttachmentDelivered(queuedMessage.uiMessageId)
             }
         }
 
@@ -4366,11 +4435,12 @@ class TorMessagingService private constructor(private val context: Context) {
         val now = System.currentTimeMillis()
         lastVerifiedPeerActivity[canonical] = now
         refreshLanPeersState()
+        val hostKey = peerHostKey(canonical)
         if (!wasOnline) {
             _connectedPeers.update { it + canonical }
             contactManager.getContactByOnion(canonical)?.let { contact ->
                 messageListener?.onPeerOnline(contact)
-                if (contact.avatarPath.isNullOrBlank()) {
+                if (contact.avatarPath.isNullOrBlank() || !java.io.File(contact.avatarPath).exists()) {
                     requestPeerProfileIfMissing(contact.id)
                 }
             }
@@ -4380,7 +4450,7 @@ class TorMessagingService private constructor(private val context: Context) {
             }
         } else {
             val prevProf = synchronized(directRichLock) {
-                directRichPrefs.getString("prof_sent:$canonical", null)
+                directRichPrefs.getString("prof_sent_v2:$hostKey", null)
             }
             if (prevProf == null) {
                 maybeSyncProfileToPeer(canonical)

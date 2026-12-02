@@ -710,4 +710,110 @@ class TorPdfAndLargeTransferTest {
         assertEquals(hash16, decoded.avatarHash)
         assertArrayEquals(avatarBytes, decoded.avatarBytes)
     }
+
+    @Test
+    fun hdAvatarPrefix_survivesSanitizeFileNameAndAcceptsLegacyVariants() {
+        val transfer = TorAttachmentTransfer(context)
+        val hash16 = "0123456789abcdef"
+        val rawMarker = "${OnionContactManager.HD_PROFILE_AVATAR_PREFIX}$hash16"
+        val meta = transfer.createMeta(
+            transferId = UUID.randomUUID(),
+            mimeType = "image/webp",
+            totalBytes = 4_096,
+            senderPublicKey = senderPubHex,
+            fileName = rawMarker
+        )
+        // Must survive sanitizeFileName unchanged so receiver's isSilentProfileAvatar matches 100% of the time.
+        assertEquals(rawMarker, meta.fileName)
+        assertTrue(meta.fileName.startsWith(OnionContactManager.HD_PROFILE_AVATAR_PREFIX))
+
+        val contactManager = OnionContactManager.getInstance(context)
+        val contactId = "hd-marker-test-${UUID.randomUUID()}"
+        val pubHex = "b".repeat(64)
+        val onionHost = "c".repeat(56) + ".onion"
+        val variants = listOf(
+            rawMarker,
+            "${OnionContactManager.HD_PROFILE_AVATAR_PREFIX}:$hash16",
+            "${OnionContactManager.HD_PROFILE_AVATAR_PREFIX}_$hash16"
+        )
+        try {
+            assertTrue(
+                contactManager.addContact(
+                    OnionContactManager.OnionContact(
+                        id = contactId,
+                        nickname = "Bob",
+                        onionAddress = "$onionHost:18888",
+                        publicKey = pubHex
+                    )
+                )
+            )
+            for (marker in variants) {
+                val tmp = File(context.cacheDir, "hd_var_${UUID.randomUUID()}.webp")
+                val bmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(0xFF10B981.toInt())
+                tmp.outputStream().use {
+                    @Suppress("DEPRECATION")
+                    bmp.compress(Bitmap.CompressFormat.WEBP, 80, it)
+                }
+                bmp.recycle()
+                assertTrue(
+                    "Expected acceptIncomingHdProfilePhoto to accept variant $marker",
+                    contactManager.acceptIncomingHdProfilePhoto(contactId, tmp.absolutePath, marker)
+                )
+                val savedPath = contactManager.getContact(contactId)?.avatarPath
+                assertNotNull(savedPath)
+                assertTrue(File(savedPath!!).name.startsWith("peer_hd_${contactId}_${hash16.take(8)}"))
+            }
+        } finally {
+            contactManager.removeContact(contactId)
+        }
+    }
+
+    @Test
+    fun onionHostKey_matchesPortedAndPortlessContactsForProfilePhotoUpdate() {
+        val contactManager = OnionContactManager.getInstance(context)
+        val contactId = "host-match-${UUID.randomUUID()}"
+        val onionHost = "dos6r4c6nysgd5upq3aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"
+        val pubHex = "d".repeat(64)
+        try {
+            assertTrue(
+                contactManager.addContact(
+                    OnionContactManager.OnionContact(
+                        id = contactId,
+                        nickname = "BC",
+                        onionAddress = "$onionHost:18888",
+                        publicKey = pubHex
+                    )
+                )
+            )
+            assertEquals(onionHost, OnionContactManager.OnionContact.onionHostKey("$onionHost:18888"))
+            assertEquals(onionHost, OnionContactManager.OnionContact.onionHostKey(onionHost))
+            assertNotNull(contactManager.getContactByOnion(onionHost))
+            assertNotNull(contactManager.getContactByOnion("$onionHost:18888"))
+
+            val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(0xFF2563EB.toInt())
+            val out = ByteArrayOutputStream()
+            @Suppress("DEPRECATION")
+            bmp.compress(Bitmap.CompressFormat.WEBP, 70, out)
+            bmp.recycle()
+            val bytes = out.toByteArray()
+
+            // Updating via portless onion must resolve and update the :18888 contact cleanly.
+            assertTrue(
+                contactManager.updateContactProfilePhotoByOnion(
+                    onionAddress = onionHost,
+                    avatarBytes = bytes,
+                    avatarHash = "abcdef1234567890",
+                    avatarStyle = "tide",
+                    nickname = "BC"
+                )
+            )
+            val updated = contactManager.getContact(contactId)
+            assertNotNull(updated?.avatarPath)
+            assertTrue(File(updated!!.avatarPath!!).exists())
+        } finally {
+            contactManager.removeContact(contactId)
+        }
+    }
 }

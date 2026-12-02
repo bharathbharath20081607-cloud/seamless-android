@@ -5,16 +5,25 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.util.Log
+import androidx.exifinterface.media.ExifInterface
+import coil.Coil
+import coil.request.ImageRequest
 import com.seamless.android.profile.ProfileManager
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.seamless.android.crypto.EncryptionService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URLDecoder
@@ -34,7 +43,7 @@ class OnionContactManager private constructor(private val context: Context) {
         private const val KEY_CONTACTS = "contacts"
         private const val SEAMLESS_URI_SCHEME = "seamless://"
         private const val UNRESOLVED_ONION = "not-available.onion:18888"
-        const val HD_PROFILE_AVATAR_PREFIX = "__seamless_hd_avatar_v1__:"
+        const val HD_PROFILE_AVATAR_PREFIX = "__seamless_hd_avatar_v1__"
 
         @Volatile
         private var instance: OnionContactManager? = null
@@ -195,6 +204,12 @@ class OnionContactManager private constructor(private val context: Context) {
                 return if (port != null) "$onionHost:$port" else onionHost
             }
 
+            fun onionHostKey(raw: String): String {
+                val clean = canonicalizeOnionEndpoint(raw)
+                val host = clean.substringBefore(":").trim().lowercase()
+                return if (V3_ONION_HOST.matches(host)) host else ""
+            }
+
             fun fromShareableLink(uri: String): OnionContact? {
                 return try {
                     if (!uri.startsWith(SEAMLESS_URI_SCHEME)) return null
@@ -334,8 +349,15 @@ class OnionContactManager private constructor(private val context: Context) {
         )
     }
 
+    private fun shortKeyToken(value: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(12)
+
     fun resolveMyProfileAvatarFile(): String? {
-        val raw = ProfileManager.getInstance(context).currentUserProfile.value?.avatarUri
+        val profile = ProfileManager.getInstance(context).currentUserProfile.value
+        val raw = profile?.avatarUri
             ?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: return null
@@ -348,18 +370,21 @@ class OnionContactManager private constructor(private val context: Context) {
             return fileCandidate.absolutePath
         }
         if (raw.startsWith("content://", ignoreCase = true)) {
-            val (hash16, bytes) = prepareMyCompactAvatarForSync()
-            if (hash16 != "none" && bytes != null && bytes.isNotEmpty()) {
-                val cached = File(contactAvatarDir, "me_cached_${hash16.take(12)}.webp")
-                if (!cached.exists()) {
-                    runCatching { cached.writeBytes(bytes) }
+            val cacheKey = "$raw|${profile.updatedAt}"
+            val token = shortKeyToken(cacheKey)
+            val recovered = File(contactAvatarDir, "me_recovered_${token}.jpg")
+            if (recovered.exists() && recovered.isFile && recovered.length() > 0L) {
+                return recovered.absolutePath
+            }
+            val cached = File(contactAvatarDir, "me_cached_${token}.webp")
+            if (cached.exists() && cached.isFile && cached.length() > 0L) {
+                return cached.absolutePath
+            }
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                val (hash16, bytes) = prepareMyCompactAvatarForSync()
+                if (hash16 != "none" && bytes != null && bytes.isNotEmpty() && cached.exists() && cached.isFile) {
+                    return cached.absolutePath
                 }
-                runCatching {
-                    contactAvatarDir.listFiles()
-                        ?.filter { it.name.startsWith("me_cached_") && it.name != cached.name }
-                        ?.forEach { it.delete() }
-                }
-                if (cached.exists() && cached.isFile) return cached.absolutePath
             }
             return raw
         }
@@ -374,11 +399,12 @@ class OnionContactManager private constructor(private val context: Context) {
             return cachedMyAvatarSync
         }
         val cacheKey = "$uriStr|${profile.updatedAt}"
-        if (cachedMyAvatarKey == cacheKey) {
+        if (cachedMyAvatarKey == cacheKey && cachedMyAvatarSync.first != "none" && cachedMyAvatarSync.second != null) {
             return cachedMyAvatarSync
         }
         val computed = runCatching {
-            val rawBmp = decodeAvatarBitmapBounded(uriStr, maxDimension = 320) ?: return@runCatching ("none" to null)
+            val rawBmp = decodeAvatarBitmapBounded(uriStr, maxDimension = 320, cacheKey = cacheKey)
+                ?: return@runCatching ("none" to null)
             val side = min(rawBmp.width, rawBmp.height).coerceAtLeast(1)
             val x = ((rawBmp.width - side) / 2).coerceAtLeast(0)
             val y = ((rawBmp.height - side) / 2).coerceAtLeast(0)
@@ -396,7 +422,7 @@ class OnionContactManager private constructor(private val context: Context) {
             }
             val out = ByteArrayOutputStream()
             var compressed: ByteArray? = null
-            for (targetPx in intArrayOf(160, 128, 96, 72)) {
+            for (targetPx in intArrayOf(160, 128, 96, 72, 64)) {
                 val scaled = if (square.width != targetPx || square.height != targetPx) {
                     Bitmap.createScaledBitmap(square, targetPx, targetPx, true)
                 } else {
@@ -405,13 +431,29 @@ class OnionContactManager private constructor(private val context: Context) {
                 for (q in intArrayOf(68, 52, 38, 26, 16, 8)) {
                     out.reset()
                     scaled.compress(format, q, out)
-                    if (out.size() in 1..2_500) {
+                    if (out.size() in 1..2_200) {
                         compressed = out.toByteArray()
                         break
                     }
                 }
                 if (scaled !== square) scaled.recycle()
                 if (compressed != null) break
+            }
+            if (compressed == null) {
+                val fallback = if (square.width != 64 || square.height != 64) {
+                    Bitmap.createScaledBitmap(square, 64, 64, true)
+                } else {
+                    square
+                }
+                for (q in intArrayOf(45, 30, 18)) {
+                    out.reset()
+                    fallback.compress(Bitmap.CompressFormat.JPEG, q, out)
+                    if (out.size() in 1..2_200) {
+                        compressed = out.toByteArray()
+                        break
+                    }
+                }
+                if (fallback !== square) fallback.recycle()
             }
             square.recycle()
 
@@ -422,11 +464,23 @@ class OnionContactManager private constructor(private val context: Context) {
             }.digest()
                 .joinToString("") { "%02x".format(it) }
                 .take(16)
+            if (uriStr.startsWith("content://", ignoreCase = true)) {
+                val token = shortKeyToken(cacheKey)
+                val cached = File(contactAvatarDir, "me_cached_${token}.webp")
+                runCatching {
+                    if (!cached.exists()) cached.writeBytes(bytes)
+                    contactAvatarDir.listFiles()
+                        ?.filter { it.name.startsWith("me_cached_") && it.name != cached.name }
+                        ?.forEach { it.delete() }
+                }
+            }
             hash16 to bytes
         }.getOrElse { "none" to null }
 
-        cachedMyAvatarKey = cacheKey
-        cachedMyAvatarSync = computed
+        if (computed.first != "none" && computed.second != null) {
+            cachedMyAvatarKey = cacheKey
+            cachedMyAvatarSync = computed
+        }
         return computed
     }
 
@@ -435,12 +489,14 @@ class OnionContactManager private constructor(private val context: Context) {
         if (cleanToken.isBlank() || cleanToken == "none") return null
         val profile = ProfileManager.getInstance(context).currentUserProfile.value
         val uriStr = profile?.avatarUri?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val cacheKey = "$uriStr|${profile.updatedAt}"
         val dest = File(contactAvatarDir, "me_hd_${cleanToken}.webp")
         if (dest.exists() && dest.length() in 1L..64_000L) {
             return dest
         }
         return runCatching {
-            val rawBmp = decodeAvatarBitmapBounded(uriStr, maxDimension = 960) ?: return@runCatching null
+            val rawBmp = decodeAvatarBitmapBounded(uriStr, maxDimension = 960, cacheKey = cacheKey)
+                ?: return@runCatching null
             val side = min(rawBmp.width, rawBmp.height).coerceAtLeast(1)
             val x = ((rawBmp.width - side) / 2).coerceAtLeast(0)
             val y = ((rawBmp.height - side) / 2).coerceAtLeast(0)
@@ -492,24 +548,141 @@ class OnionContactManager private constructor(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun decodeAvatarBitmapBounded(uriStr: String, maxDimension: Int): Bitmap? {
-        fun openStream(): java.io.InputStream? = when {
-            uriStr.startsWith("file://", ignoreCase = true) ->
-                Uri.parse(uriStr).path?.let(::File)?.takeIf { it.exists() }?.inputStream()
-            uriStr.startsWith("/") ->
-                File(uriStr).takeIf { it.exists() }?.inputStream()
-            else ->
-                context.contentResolver.openInputStream(Uri.parse(uriStr))
+    private fun ensureSoftwareArgb8888(bmp: Bitmap): Bitmap {
+        if (bmp.config == Bitmap.Config.ARGB_8888) return bmp
+        return bmp.copy(Bitmap.Config.ARGB_8888, false)?.also {
+            if (it !== bmp) bmp.recycle()
+        } ?: bmp
+    }
+
+    private fun applyExifOrientation(bmp: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            else -> return bmp
         }
+        return runCatching {
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (rotated !== bmp) bmp.recycle()
+            rotated
+        }.getOrDefault(bmp)
+    }
+
+    private fun decodeAvatarBitmapBounded(
+        uriStr: String,
+        maxDimension: Int,
+        cacheKey: String = uriStr
+    ): Bitmap? {
+        val recoveredFile = File(contactAvatarDir, "me_recovered_${shortKeyToken(cacheKey)}.jpg")
+
+        fun openStream(): java.io.InputStream? = runCatching {
+            when {
+                uriStr.startsWith("file://", ignoreCase = true) ->
+                    Uri.parse(uriStr).path?.let(::File)?.takeIf { it.exists() }?.inputStream()
+                uriStr.startsWith("/") ->
+                    File(uriStr).takeIf { it.exists() }?.inputStream()
+                else ->
+                    context.contentResolver.openInputStream(Uri.parse(uriStr))
+            }
+        }.getOrNull() ?: recoveredFile.takeIf { it.exists() && it.length() > 0L }?.let {
+            runCatching { it.inputStream() }.getOrNull()
+        }
+
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        openStream()?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sampleSize = 1
-        while (bounds.outWidth / sampleSize > maxDimension * 2 || bounds.outHeight / sampleSize > maxDimension * 2) {
-            sampleSize *= 2
+        val probed = openStream()?.use { BitmapFactory.decodeStream(it, null, bounds); true } ?: false
+        if (probed && bounds.outWidth > 0 && bounds.outHeight > 0) {
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDimension * 2 || bounds.outHeight / sampleSize > maxDimension * 2) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = openStream()?.use { BitmapFactory.decodeStream(it, null, opts) }
+            if (decoded != null) {
+                val orientation = runCatching {
+                    openStream()?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+                return ensureSoftwareArgb8888(applyExifOrientation(decoded, orientation))
+            }
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        return openStream()?.use { BitmapFactory.decodeStream(it, null, opts) }
+
+        // Legacy content:// fallback: recover from Coil's local image cache when URI read grants expired.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            val recovered = runCatching {
+                runBlocking(Dispatchers.IO) {
+                    val req = ImageRequest.Builder(context)
+                        .data(Uri.parse(uriStr))
+                        .allowHardware(false)
+                        .size(maxDimension)
+                        .build()
+                    val drawable = Coil.imageLoader(context).execute(req).drawable ?: return@runBlocking null
+                    val rawBmp = when (drawable) {
+                        is BitmapDrawable -> drawable.bitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                        else -> {
+                            val w = drawable.intrinsicWidth.coerceIn(1, maxDimension)
+                            val h = drawable.intrinsicHeight.coerceIn(1, maxDimension)
+                            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { canvasBmp ->
+                                val canvas = Canvas(canvasBmp)
+                                drawable.setBounds(0, 0, canvas.width, canvas.height)
+                                drawable.draw(canvas)
+                            }
+                        }
+                    } ?: return@runBlocking null
+                    ensureSoftwareArgb8888(rawBmp)
+                }
+            }.getOrNull()
+            if (recovered != null) {
+                runCatching {
+                    recoveredFile.outputStream().use { out ->
+                        recovered.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    }
+                    contactAvatarDir.listFiles()
+                        ?.filter { it.name.startsWith("me_recovered_") && it.name != recoveredFile.name }
+                        ?.forEach { it.delete() }
+                }
+                return recovered
+            }
+        }
+        return null
+    }
+
+    fun updateContactProfilePhotoByOnion(
+        onionAddress: String,
+        avatarBytes: ByteArray?,
+        avatarHash: String,
+        avatarStyle: String? = null,
+        nickname: String? = null
+    ): Boolean {
+        val contact = getContactByOnion(onionAddress) ?: return false
+        return updateContactProfilePhoto(
+            contactId = contact.id,
+            avatarBytes = avatarBytes,
+            avatarHash = avatarHash,
+            avatarStyle = avatarStyle,
+            nickname = nickname
+        )
     }
 
     fun updateContactProfilePhoto(
@@ -580,6 +753,8 @@ class OnionContactManager private constructor(private val context: Context) {
         }
         val cleanToken = markerFileName
             .removePrefix(HD_PROFILE_AVATAR_PREFIX)
+            .removePrefix(":")
+            .removePrefix("_")
             .trim()
             .lowercase()
             .replace(Regex("[^a-f0-9]"), "")
@@ -892,6 +1067,8 @@ class OnionContactManager private constructor(private val context: Context) {
     }
 
     private fun normalizeOnion(onionAddress: String): String {
+        val host = OnionContact.onionHostKey(onionAddress)
+        if (host.isNotBlank()) return host
         return OnionContact.canonicalizeOnionEndpoint(onionAddress)
             .lowercase()
             .takeIf { it != UNRESOLVED_ONION }
