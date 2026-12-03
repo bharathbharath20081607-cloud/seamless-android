@@ -23,7 +23,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -103,7 +103,8 @@ class TorDaemonManager private constructor(private val application: Application)
         val state: DaemonState = DaemonState.NOT_STARTED,
         val bootstrapPercent: Int = 0,
         val onionAddress: String? = null,
-        val error: String? = null
+        val error: String? = null,
+        val clockSkewSeconds: Long? = null
     )
     
     private val _status = MutableStateFlow(DaemonStatus())
@@ -124,8 +125,8 @@ class TorDaemonManager private constructor(private val application: Application)
         onion.trim().lowercase().removeSuffix(".onion")
     
     // Executors for TorWrapper
-    private val ioExecutor: Executor = Executors.newCachedThreadPool()
-    private val eventExecutor: Executor = Executors.newSingleThreadExecutor()
+    private val ioExecutor: ExecutorService = Executors.newCachedThreadPool()
+    private val eventExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     
     // Tor wrapper instance
     private var torWrapper: TorWrapper? = null
@@ -196,10 +197,9 @@ class TorDaemonManager private constructor(private val application: Application)
             loadPrivateKey()
             loadMailboxPrivateKey()
             
-            // ━━━ Configure Bridges / Pluggable Transports ━━━
+            // ━━━ Resolve Bridges / Pluggable Transports (applied via ControlPort after wrapper.start()) ━━━
             val ptManager = PluggableTransportManager.getInstance(application)
             val ptConfig = ptManager.transportConfig.value ?: runCatching { ptManager.initialize() }.getOrNull()
-            configureBridges()
             
             // AndroidTorWrapper creates its own process wake lock and requires
             // a real manager here; passing null fails during wrapper creation.
@@ -281,6 +281,8 @@ class TorDaemonManager private constructor(private val application: Application)
                 
                 override fun onClockSkewDetected(skewSeconds: Long) {
                     Log.w(TAG, "Clock skew detected: ${skewSeconds}s")
+                    val reported = if (kotlin.math.abs(skewSeconds) >= 60L) skewSeconds else null
+                    _status.value = _status.value.copy(clockSkewSeconds = reported)
                 }
             })
             
@@ -289,15 +291,59 @@ class TorDaemonManager private constructor(private val application: Application)
             torWrapper = wrapper
             isRunning.set(true)
 
-            if (ptConfig != null && ptConfig.bridges.isNotEmpty()) {
-                runCatching { wrapper.enableBridges(ptConfig.bridges) }
-                    .onFailure { Log.w(TAG, "enableBridges failed: ${it.message}") }
+            // Start Tor (writes clean torrc and opens ControlPort; network remains disabled until enableNetwork(true))
+            wrapper.start()
+
+            // Apply bridges AFTER wrapper.start() (ControlPort is now open) and BEFORE enableNetwork(true)
+            // so censored regions never leak direct clearnet connections to Tor directory authorities.
+            val sanitizedBridges = ptConfig?.bridges
+                ?.mapNotNull { PluggableTransportManager.normalizeBridgeLineForControlPort(it) }
+                ?.distinct()
+                .orEmpty()
+            val requiresBridges = ptConfig != null &&
+                ptConfig.strategy != CensorshipDetector.TransportStrategy.VANILLA
+
+            if (sanitizedBridges.isNotEmpty()) {
+                val bridgeResult = runCatching {
+                    wrapper.enableBridges(sanitizedBridges)
+                    if (ptConfig?.strategy == CensorshipDetector.TransportStrategy.WEBTUNNEL &&
+                        !ptConfig.ptBinaryPath.isNullOrBlank()
+                    ) {
+                        sendControlCommands(
+                            listOf("SETCONF ClientTransportPlugin=\"webtunnel exec ${ptConfig.ptBinaryPath}\"")
+                        )
+                    }
+                }
+                if (bridgeResult.isFailure) {
+                    val err = bridgeResult.exceptionOrNull()
+                    Log.e(TAG, "enableBridges failed: ${err?.message}")
+                    if (requiresBridges) {
+                        runCatching { wrapper.stop() }
+                        isRunning.set(false)
+                        torWrapper = null
+                        _status.value = DaemonStatus(
+                            state = DaemonState.ERROR,
+                            error = "Bridge configuration failed (${ptConfig?.strategy?.name}): ${err?.message ?: "unknown"}"
+                        )
+                        return@withContext false
+                    }
+                } else {
+                    Log.i(TAG, "🌉 Applied ${sanitizedBridges.size} sanitized bridge(s) via ControlPort")
+                }
+            } else if (requiresBridges) {
+                Log.e(TAG, "Refusing unbridged Tor startup while ${ptConfig?.strategy?.name} is required")
+                runCatching { wrapper.stop() }
+                isRunning.set(false)
+                torWrapper = null
+                _status.value = DaemonStatus(
+                    state = DaemonState.ERROR,
+                    error = "No valid bridges available for ${ptConfig?.strategy?.name}"
+                )
+                return@withContext false
             } else {
                 runCatching { wrapper.disableBridges() }
             }
 
-            // Start Tor
-            wrapper.start()
             applyMobileTorConfig()
             applyIpv6Preference(wrapper)
 
@@ -306,8 +352,9 @@ class TorDaemonManager private constructor(private val application: Application)
             // for full network bootstrap.
             scheduleHiddenServicePublish("daemon-started")
             
-            // Enable networking
+            // Enable networking and ensure Tor is active (not dormant)
             wrapper.enableNetwork(true)
+            sendControlCommands(listOf("SIGNAL ACTIVE"))
             
             Log.i(TAG, "🚀 Tor daemon started successfully")
             true
@@ -405,21 +452,23 @@ class TorDaemonManager private constructor(private val application: Application)
         virtualPort: Int,
         privateKeyBlob: String
     ): String? = withContext(Dispatchers.IO) {
-        val wrapper = torWrapper
-        if (wrapper == null || !wrapper.isTorRunning) {
-            Log.e(TAG, "Cannot publish custom hidden service - Tor not running")
-            return@withContext null
-        }
-        
-        try {
-            Log.i(TAG, "📡 Publishing custom hidden service: localPort=$localPort, virtualPort=$virtualPort")
-            val props = wrapper.publishHiddenService(localPort, virtualPort, privateKeyBlob)
-            val onionAddress = props.onion
-            Log.i(TAG, "✅ Custom hidden service published: ${onionAddress.take(16)}...onion")
-            onionAddress
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to publish custom hidden service: ${e.message}", e)
-            null
+        publishMutex.withLock {
+            val wrapper = torWrapper
+            if (wrapper == null || !wrapper.isTorRunning) {
+                Log.e(TAG, "Cannot publish custom hidden service - Tor not running")
+                return@withContext null
+            }
+
+            try {
+                Log.i(TAG, "📡 Publishing custom hidden service: localPort=$localPort, virtualPort=$virtualPort")
+                val props = wrapper.publishHiddenService(localPort, virtualPort, privateKeyBlob)
+                val onionAddress = props.onion
+                Log.i(TAG, "✅ Custom hidden service published: ${onionAddress.take(12)}...onion")
+                onionAddress
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to publish custom hidden service: ${e.message}", e)
+                null
+            }
         }
     }
 
@@ -427,18 +476,21 @@ class TorDaemonManager private constructor(private val application: Application)
      * Remove a custom hidden service by its onion address.
      */
     suspend fun removeCustomHiddenService(onionAddress: String) = withContext(Dispatchers.IO) {
-        val wrapper = torWrapper
-        if (wrapper == null) {
-            Log.e(TAG, "Cannot remove custom hidden service - Tor not running")
-            return@withContext
-        }
-        
-        try {
-            Log.i(TAG, "📡 Removing custom hidden service: $onionAddress")
-            wrapper.removeHiddenService(onionAddress)
-            Log.i(TAG, "✅ Custom hidden service removed: $onionAddress")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to remove custom hidden service: ${e.message}", e)
+        publishMutex.withLock {
+            val wrapper = torWrapper
+            if (wrapper == null) {
+                Log.e(TAG, "Cannot remove custom hidden service - Tor not running")
+                return@withContext
+            }
+
+            try {
+                val redacted = "${onionAddress.take(12)}...onion"
+                Log.i(TAG, "📡 Removing custom hidden service: $redacted")
+                wrapper.removeHiddenService(onionAddress)
+                Log.i(TAG, "✅ Custom hidden service removed: $redacted")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to remove custom hidden service: ${e.message}", e)
+            }
         }
     }
     
@@ -737,9 +789,13 @@ class TorDaemonManager private constructor(private val application: Application)
                     applyIpv6Preference(wrapper)
                     wrapper.enableNetwork(true)
                     applyMobileTorConfig()
-                    Log.i(TAG, "🔌 Tor networking enabled")
-                    delay(3000) // Wait for circuits to rebuild
-                    republishHiddenServiceWithRetry()
+                    sendControlCommands(listOf("SETCONF DormantCanceledByStartup=1", "SIGNAL ACTIVE"))
+                    runCatching { OkHttpProvider.reset() }
+                    Log.i(TAG, "🔌 Tor networking enabled (SIGNAL ACTIVE)")
+                    if (hiddenServiceProps == null) {
+                        delay(2000)
+                        republishHiddenServiceWithRetry()
+                    }
                 } else {
                     wrapper.enableNetwork(false)
                     Log.i(TAG, "🔌 Tor networking disabled")
@@ -753,55 +809,56 @@ class TorDaemonManager private constructor(private val application: Application)
     /**
      * Forces C-Tor to tear down stalled OR sockets after a Wi-Fi <-> Cellular interface
      * handover by bouncing DisableNetwork cleanly (since AbstractTorWrapper.enableNetwork(true)
-     * is a no-op when already true), re-applying dual-stack/mobile SETCONF tuning, and signaling NEWNYM.
+     * is a no-op when already true), re-applying dual-stack/mobile SETCONF tuning, and waking
+     * Tor with SIGNAL ACTIVE. Does NOT send SIGNAL NEWNYM or DEL_ONION so live hidden service
+     * descriptors and introduction points survive the transition cleanly.
      */
     suspend fun resetNetworkForHandover() = withContext(Dispatchers.IO) {
         val wrapper = torWrapper ?: return@withContext
         if (!wrapper.isTorRunning) return@withContext
         handoverMutex.withLock {
             try {
-                Log.i(TAG, "🔄 Resetting Tor circuits for network handover")
+                Log.i(TAG, "🔄 Resetting Tor circuits for network handover (SIGNAL ACTIVE, preserving HS)")
                 runCatching { wrapper.enableNetwork(false) }
                 delay(250)
                 applyIpv6Preference(wrapper)
                 wrapper.enableNetwork(true)
                 applyMobileTorConfig()
-                sendControlCommands(listOf("SIGNAL NEWNYM"))
-                uploadedOnions.clear()
+                sendControlCommands(listOf("SETCONF DormantCanceledByStartup=1", "SIGNAL ACTIVE"))
+                runCatching { OkHttpProvider.reset() }
             } catch (e: Exception) {
                 Log.w(TAG, "Handover Tor reset failed: ${e.message}")
             }
         }
-        delay(2000)
-        republishHiddenServiceWithRetry()
+        if (hiddenServiceProps == null) {
+            delay(1500)
+            republishHiddenServiceWithRetry()
+        }
     }
     
     /**
      * Republish hidden service with retry logic.
-     * Called after Doze exit or network change to ensure we're reachable.
+     * Ensures ADD_ONION is registered without destructively tearing down an active service.
      */
     suspend fun republishHiddenServiceWithRetry(maxAttempts: Int = 3): Boolean {
         if (!isRunning.get() || _status.value.state != DaemonState.CONNECTED) return false
 
-        val alreadyUploaded = publishMutex.withLock {
+        val alreadyRegistered = publishMutex.withLock {
             val existing = hiddenServiceProps
             if (existing != null && existing.onion.isNotBlank() && torWrapper?.isTorRunning == true) {
                 val normalized = normalizeOnionKey(existing.onion)
                 if (uploadedOnions.contains(normalized)) {
-                    Log.d(TAG, "✅ Hidden service ${existing.onion.take(16)}...onion descriptor already uploaded — skipping republish")
-                    true
+                    Log.d(TAG, "✅ Hidden service ${existing.onion.take(12)}...onion descriptor already uploaded — skipping republish")
                 } else {
-                    Log.i(TAG, "♻️ Removing un-uploaded hidden service ${existing.onion.take(16)}...onion before republish")
-                    uploadedOnions.remove(normalized)
-                    runCatching { torWrapper?.removeHiddenService(existing.onion) }
-                    hiddenServiceProps = null
-                    false
+                    Log.d(TAG, "♻️ Hidden service ${existing.onion.take(12)}...onion already registered — waking Tor to refresh descriptor")
+                    sendControlCommands(listOf("SIGNAL ACTIVE"))
                 }
+                true
             } else {
                 false
             }
         }
-        if (alreadyUploaded) return true
+        if (alreadyRegistered) return true
 
         for (attempt in 1..maxAttempts) {
             val onion = try {
@@ -849,12 +906,16 @@ class TorDaemonManager private constructor(private val application: Application)
      */
     fun destroy() {
         stopHealthMonitoring()
-        instance = null
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 stop()
             } finally {
+                if (instance === this@TorDaemonManager) {
+                    instance = null
+                }
                 scope.cancel()
+                runCatching { ioExecutor.shutdown() }
+                runCatching { eventExecutor.shutdown() }
             }
         }
     }
@@ -951,25 +1012,22 @@ class TorDaemonManager private constructor(private val application: Application)
     /**
      * Re-applies mobile-tuned C-Tor parameters over the authenticated ControlPort
      * because onionwrapper's wrapper.start() overwrites torrc on disk.
+     * Enables Proposal 304 ExtendedErrors + IsolateSOCKSAuth/IsolateDestAddr/IsolateDestPort.
      */
     private fun applyMobileTorConfig() {
         val ok = sendControlCommands(
             listOf(
-                "SETCONF KeepalivePeriod=25 NewCircuitPeriod=20 MaxCircuitDirtiness=600 LearnCircuitBuildTimeout=1 NumEntryGuards=2 SocksTimeout=45 CircuitStreamTimeout=20 ConnectionPadding=auto UseMicrodescriptors=1"
+                "SETCONF SocksPort=\"127.0.0.1:$HIDDEN_SERVICE_SOCKS_PORT IsolateSOCKSAuth IsolateDestAddr IsolateDestPort ExtendedErrors\"",
+                "SETCONF KeepalivePeriod=25 NewCircuitPeriod=20 MaxCircuitDirtiness=600 LearnCircuitBuildTimeout=1 NumEntryGuards=2 SocksTimeout=65 DormantCanceledByStartup=1 ConnectionPadding=auto UseMicrodescriptors=1"
             )
         )
-        runCatching {
-            sendControlCommands(
-                listOf("SETCONF HiddenServicePoWDefensesEnabled=1 HiddenServiceNumIntroductionPoints=4 HiddenServiceMaxStreamsCloseCircuit=0")
-            )
-        }
         runCatching {
             sendControlCommands(
                 listOf("SETCONF ConfluxEnabled=1 ConfluxClientUX=high_throughput")
             )
         }
         if (ok) {
-            Log.i(TAG, "⚙️ Applied mobile C-Tor 0.4.9 + Conflux tuning via batched ControlPort SETCONF")
+            Log.i(TAG, "⚙️ Applied mobile C-Tor 0.4.9 + Proposal 304 ExtendedErrors + Conflux tuning via ControlPort")
         }
     }
 
@@ -1050,43 +1108,7 @@ class TorDaemonManager private constructor(private val application: Application)
         }
     }
     
-    /**
-     * Write bridge/PT configuration to daemon's torrc before starting.
-     * The C-Tor binary in onionwrapper reads torrc from its data directory.
-     */
-    private fun configureBridges() {
-        try {
-            val ptManager = PluggableTransportManager.getInstance(application)
-            val bridgeLines = ptManager.generateBridgeConfig().trim()
-
-            // Always apply mobile-tuned low-latency torrc settings so C-Tor keeps
-            // guards and hidden-service rendezvous circuits warm across carrier/NAT
-            // transitions, and append pluggable transport bridges when enabled.
-            val baseTorrc = buildString {
-                appendLine("ClientOnly 1")
-                appendLine("KeepalivePeriod 25")
-                appendLine("NewCircuitPeriod 20")
-                appendLine("MaxCircuitDirtiness 600")
-                appendLine("CircuitBuildTimeout 25")
-                appendLine("LearnCircuitBuildTimeout 1")
-                appendLine("NumEntryGuards 2")
-                appendLine("SocksTimeout 30")
-                appendLine("CircuitStreamTimeout 20")
-                appendLine("ConfluxEnabled 1")
-                appendLine("ConfluxClientUX high_throughput")
-                if (bridgeLines.isNotEmpty()) {
-                    appendLine(bridgeLines)
-                }
-            }
-
-            val torrcFile = File(torDirectory, "torrc")
-            torrcFile.parentFile?.mkdirs()
-            torrcFile.writeText(baseTorrc)
-            Log.i(TAG, "⚙️ Wrote mobile-tuned torrc (bridges=${bridgeLines.isNotEmpty()})")
-        } catch (e: Exception) {
-            Log.w(TAG, "⚠️ Failed to configure bridges (proceeding without): ${e.message}")
-        }
-    }
+    // Bridges are now applied exclusively via ControlPort after wrapper.start() and before enableNetwork(true).
     
     // ===== Health Monitoring =====
     

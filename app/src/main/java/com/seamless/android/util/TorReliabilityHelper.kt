@@ -131,8 +131,11 @@ object TorReliabilityHelper {
             if (context !is Activity) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            val resolved = runCatching { pm.resolveActivity(intent, 0) != null }.getOrDefault(false)
-            if (!resolved) continue
+            val isExplicitComponent = intent.component != null
+            if (!isExplicitComponent) {
+                val resolved = runCatching { pm.resolveActivity(intent, 0) != null }.getOrDefault(false)
+                if (!resolved) continue
+            }
             val launched = runCatching { context.startActivity(intent); true }.getOrDefault(false)
             if (launched) return true
         }

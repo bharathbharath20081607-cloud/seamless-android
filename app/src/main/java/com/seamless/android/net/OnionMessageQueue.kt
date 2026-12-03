@@ -85,6 +85,34 @@ class OnionMessageQueue private constructor(private val context: Context) {
         // Cleanup
         const val MESSAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000L  // 7 days
         const val CLEANUP_INTERVAL_MS = 60 * 60 * 1000L     // 1 hour
+        const val STALE_SENDING_RECOVERY_MS = 90_000L       // 90 seconds
+
+        internal fun deliveryStateRank(state: OnionMessageProtocol.DeliveryState): Int = when (state) {
+            OnionMessageProtocol.DeliveryState.FAILED -> 0
+            OnionMessageProtocol.DeliveryState.PENDING -> 1
+            OnionMessageProtocol.DeliveryState.SENDING -> 2
+            OnionMessageProtocol.DeliveryState.SENT -> 3
+            OnionMessageProtocol.DeliveryState.DELIVERED -> 4
+            OnionMessageProtocol.DeliveryState.READ -> 5
+        }
+
+        internal fun isAllowedDeliveryTransition(
+            current: OnionMessageProtocol.DeliveryState?,
+            next: OnionMessageProtocol.DeliveryState
+        ): Boolean {
+            if (current == null) return true
+            if (next == OnionMessageProtocol.DeliveryState.FAILED) {
+                return current != OnionMessageProtocol.DeliveryState.DELIVERED &&
+                    current != OnionMessageProtocol.DeliveryState.READ
+            }
+            // Allow active retransmission of an unacknowledged SENT frame.
+            if (current == OnionMessageProtocol.DeliveryState.SENT &&
+                next == OnionMessageProtocol.DeliveryState.SENDING
+            ) {
+                return true
+            }
+            return deliveryStateRank(next) >= deliveryStateRank(current)
+        }
         
         @Volatile
         private var instance: OnionMessageQueue? = null
@@ -726,9 +754,90 @@ class OnionMessageQueue private constructor(private val context: Context) {
      * Mark a message as read
      */
     suspend fun markRead(messageId: String) = mutex.withLock {
+        val msg = findMessage(messageId)
         updateMessageState(messageId, OnionMessageProtocol.DeliveryState.READ)
         deliveryStatus[messageId]?.readAt = System.currentTimeMillis()
+        if (msg != null && msg.completesUiMessage) {
+            removeFromQueue(messageId)
+        }
         saveToDisk()
+    }
+
+    /** Reverts in-flight SENDING items back to PENDING (e.g. on coroutine cancellation). */
+    suspend fun revertSendingToPending(messageIds: Collection<String>) = mutex.withLock {
+        if (messageIds.isEmpty()) return@withLock
+        val now = System.currentTimeMillis()
+        var changed = false
+        for (id in messageIds) {
+            val msg = findMessage(id) ?: continue
+            if (msg.state == OnionMessageProtocol.DeliveryState.SENDING) {
+                msg.state = OnionMessageProtocol.DeliveryState.PENDING
+                msg.nextRetryAt = now
+                deliveryStatus[id]?.state = OnionMessageProtocol.DeliveryState.PENDING
+                changed = true
+            }
+        }
+        if (changed) saveToDisk()
+    }
+
+    /**
+     * Immediately wakes PENDING frames and recovers stale SENDING frames for a peer
+     * that just came online or reconnected so it does not wait out old retry backoff.
+     */
+    suspend fun expeditePendingForRecipient(recipientOnion: String): Int = mutex.withLock {
+        val canonical = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(recipientOnion)
+            .ifBlank { recipientOnion }
+        val now = System.currentTimeMillis()
+        var woken = 0
+        queues.forEach { (key, list) ->
+            val keyCanon = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(key).ifBlank { key }
+            if (keyCanon != canonical && key != canonical) return@forEach
+            for (m in list) {
+                when (m.state) {
+                    OnionMessageProtocol.DeliveryState.PENDING -> {
+                        if (m.nextRetryAt > now) {
+                            m.nextRetryAt = now
+                            woken++
+                        }
+                    }
+                    OnionMessageProtocol.DeliveryState.SENDING -> {
+                        if (m.lastAttemptAt <= 0L || now - m.lastAttemptAt >= STALE_SENDING_RECOVERY_MS) {
+                            m.state = OnionMessageProtocol.DeliveryState.PENDING
+                            m.nextRetryAt = now
+                            deliveryStatus[m.id]?.state = OnionMessageProtocol.DeliveryState.PENDING
+                            woken++
+                        }
+                    }
+                    else -> {}
+                }
+            }
+        }
+        woken
+    }
+
+    /**
+     * Returns true if any non-parity required attachment frame (FILE_META / FILE_CHUNK)
+     * for [uiMessageId] has not yet been acknowledged as DELIVERED/READ.
+     */
+    suspend fun hasUnackedRequiredAttachmentFrames(
+        uiMessageId: String,
+        excludingFrameId: String? = null
+    ): Boolean = mutex.withLock {
+        for (queue in queues.values) {
+            for (item in queue) {
+                if (item.uiMessageId != uiMessageId || item.id == excludingFrameId) continue
+                val type = frameType(item)
+                val isRequired = type == OnionMessageProtocol.FrameType.FILE_META ||
+                    type == OnionMessageProtocol.FrameType.FILE_CHUNK
+                if (isRequired &&
+                    item.state != OnionMessageProtocol.DeliveryState.DELIVERED &&
+                    item.state != OnionMessageProtocol.DeliveryState.READ
+                ) {
+                    return@withLock true
+                }
+            }
+        }
+        false
     }
     
     /**
@@ -738,6 +847,11 @@ class OnionMessageQueue private constructor(private val context: Context) {
         for (queue in queues.values) {
             val message = queue.find { it.id == messageId }
             if (message != null) {
+                if (message.state == OnionMessageProtocol.DeliveryState.DELIVERED ||
+                    message.state == OnionMessageProtocol.DeliveryState.READ
+                ) {
+                    return@withLock
+                }
                 message.retryCount++
                 message.lastAttemptAt = System.currentTimeMillis()
                 
@@ -932,6 +1046,10 @@ class OnionMessageQueue private constructor(private val context: Context) {
     }
     
     private fun updateMessageState(messageId: String, newState: OnionMessageProtocol.DeliveryState) {
+        val currentState = findMessage(messageId)?.state ?: deliveryStatus[messageId]?.state
+        if (!isAllowedDeliveryTransition(currentState, newState)) {
+            return
+        }
         findMessage(messageId)?.let { message ->
             message.state = newState
         }
@@ -1001,7 +1119,8 @@ class OnionMessageQueue private constructor(private val context: Context) {
         val fc = flowFor(recipient)
         val retryFrames = currentTransfer.filter {
             !it.mailboxStored &&
-                it.state == OnionMessageProtocol.DeliveryState.SENT &&
+                (it.state == OnionMessageProtocol.DeliveryState.SENT ||
+                    it.state == OnionMessageProtocol.DeliveryState.SENDING) &&
                 isDueForDelivery(it, now)
         }
         if (retryFrames.isNotEmpty()) {
@@ -1014,7 +1133,11 @@ class OnionMessageQueue private constructor(private val context: Context) {
         }
 
         val inFlight = currentTransfer.count {
-            !it.mailboxStored && it.state == OnionMessageProtocol.DeliveryState.SENT
+            !it.mailboxStored &&
+                (it.state == OnionMessageProtocol.DeliveryState.SENT ||
+                    (it.state == OnionMessageProtocol.DeliveryState.SENDING &&
+                        it.lastAttemptAt > 0L &&
+                        now - it.lastAttemptAt < STALE_SENDING_RECOVERY_MS))
         }
         val slots = fc.cwnd - inFlight
         if (slots <= 0) return emptyList()
@@ -1061,6 +1184,9 @@ class OnionMessageQueue private constructor(private val context: Context) {
         if (isExpired(message, now)) return false
         return when (message.state) {
             OnionMessageProtocol.DeliveryState.PENDING -> message.nextRetryAt <= now
+            OnionMessageProtocol.DeliveryState.SENDING ->
+                // Recover mid-flight frames stranded by a crash or cancelled delivery job.
+                message.lastAttemptAt <= 0L || now - message.lastAttemptAt >= STALE_SENDING_RECOVERY_MS
             OnionMessageProtocol.DeliveryState.SENT -> when {
                 // Older persisted queues can contain SENT frames without an
                 // attempt timestamp. Treat those as due instead of leaving a

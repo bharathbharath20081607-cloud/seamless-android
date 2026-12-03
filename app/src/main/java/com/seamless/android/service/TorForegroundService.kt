@@ -71,8 +71,9 @@ class TorForegroundService : Service() {
                 }
                 Log.i(TAG, "🧅 TorForegroundService start requested")
             } catch (e: Exception) {
-                Log.w(TAG, "Background foreground-service start deferred by OS (${e.message}); scheduling worker")
+                Log.w(TAG, "Background foreground-service start deferred by OS (${e.message}); scheduling expedited worker")
                 runCatching { TorBackgroundWorker.schedule(context.applicationContext) }
+                runCatching { TorBackgroundWorker.enqueueExpeditedNow(context.applicationContext) }
             }
         }
 
@@ -88,6 +89,7 @@ class TorForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var statusJob: Job? = null
     private var wakeLockRenewalJob: Job? = null
+    private var handoverJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -153,6 +155,19 @@ class TorForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand")
+        serviceScope.launch {
+            runCatching {
+                val messaging = TorMessagingService.getInstance(applicationContext)
+                val st = messaging.serviceState.value
+                if (st == TorMessagingService.ServiceState.STOPPED || st == TorMessagingService.ServiceState.ERROR) {
+                    Log.i(TAG, "🚀 Restarting TorMessagingService from onStartCommand (state=$st)")
+                    messaging.start()
+                } else {
+                    TorDaemonManager.getInstance(applicationContext as Application).enableNetwork(true)
+                    messaging.onNetworkRestored()
+                }
+            }
+        }
         return START_STICKY // Auto-restart if killed
     }
 
@@ -166,6 +181,15 @@ class TorForegroundService : Service() {
         super.onTaskRemoved(rootIntent)
         runCatching {
             if (TorPreferenceManager.get(applicationContext) != TorMode.ON) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                !com.seamless.android.util.TorReliabilityHelper.isBatteryOptimizationIgnored(applicationContext)
+            ) {
+                // On Android 12–16 without battery exemption, AlarmManager -> getForegroundService
+                // throws ForegroundServiceStartNotAllowedException. Fall back to WorkManager cleanly.
+                TorBackgroundWorker.schedule(applicationContext)
+                Log.i(TAG, "🧅 Deferred post-task-removal restart to TorBackgroundWorker (battery optimization active)")
+                return
+            }
             val restartIntent = Intent(applicationContext, TorForegroundService::class.java).apply {
                 setPackage(packageName)
             }
@@ -248,16 +272,12 @@ class TorForegroundService : Service() {
                 if (isDoze) {
                     Log.i(TAG, "Device entered Doze; keeping foreground Tor session enabled")
                 } else {
-                    Log.i(TAG, "⚡ Device exited Doze → re-enabling Tor network")
+                    Log.i(TAG, "⚡ Device exited Doze → waking Tor (SIGNAL ACTIVE)")
                     serviceScope.launch {
                         try {
                             TorDaemonManager.getInstance(applicationContext as Application)
                                 .enableNetwork(true)
-
-                            // Force republish hidden service so peers can find us
-                            delay(2000) // Wait for circuits to rebuild
-                            TorHiddenServiceManager.getInstance(applicationContext)
-                                .republishHiddenService()
+                            delay(1200)
                             TorMessagingService.getInstance(applicationContext).apply {
                                 refreshMailboxHost()
                                 onNetworkRestored()
@@ -271,7 +291,12 @@ class TorForegroundService : Service() {
         }
 
         val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
-        registerReceiver(dozeReceiver, filter)
+        androidx.core.content.ContextCompat.registerReceiver(
+            this,
+            dozeReceiver,
+            filter,
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         Log.d(TAG, "Registered Doze mode receiver")
     }
 
@@ -294,31 +319,36 @@ class TorForegroundService : Service() {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         var lastAvailableNetworkHandle = cm.activeNetwork?.networkHandle ?: 0L
 
+        fun scheduleDebouncedHandover(reason: String) {
+            handoverJob?.cancel()
+            handoverJob = serviceScope.launch {
+                // Coalesce rapid onAvailable + onLost events during Wi-Fi <-> Cellular transitions
+                delay(350L)
+                try {
+                    Log.i(TAG, "🌐 Executing coalesced Tor handover ($reason)")
+                    TorDaemonManager.getInstance(applicationContext as Application)
+                        .resetNetworkForHandover()
+                    TorMessagingService.getInstance(applicationContext).apply {
+                        refreshMailboxHost()
+                        onNetworkRestored()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error during Tor network handover ($reason): ${e.message}")
+                }
+            }
+        }
+
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val handle = network.networkHandle
                 if (handle != 0L && handle == lastAvailableNetworkHandle) {
-                    Log.d(TAG, "🌐 Network already active (handle=$handle) — skipping redundant Tor HS republish")
+                    Log.d(TAG, "🌐 Network already active (handle=$handle) — skipping redundant handover")
                     return
                 }
                 lastAvailableNetworkHandle = handle
-                Log.i(TAG, "🌐 Network available (handle=$handle) → rebuilding Tor circuits")
-                serviceScope.launch {
-                    try {
-                        // Reset Tor circuits across interface handover (bounces DisableNetwork + NEWNYM).
-                        TorDaemonManager.getInstance(applicationContext as Application)
-                            .resetNetworkForHandover()
-
-                        TorHiddenServiceManager.getInstance(applicationContext)
-                            .republishHiddenService()
-                        TorMessagingService.getInstance(applicationContext).apply {
-                            refreshMailboxHost()
-                            onNetworkRestored()
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error on network available: ${e.message}")
-                    }
-                }
+                scheduleDebouncedHandover("onAvailable handle=$handle")
             }
 
             override fun onLost(network: Network) {
@@ -326,23 +356,16 @@ class TorForegroundService : Service() {
                 val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
                 val stillOnline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
                 if (stillOnline) {
-                    lastAvailableNetworkHandle = activeNet?.networkHandle ?: 0L
-                    Log.i(TAG, "📶 Previous network lost, switching Tor circuits onto active internet network")
-                    serviceScope.launch {
-                        try {
-                            TorDaemonManager.getInstance(applicationContext as Application)
-                                .resetNetworkForHandover()
-                            TorHiddenServiceManager.getInstance(applicationContext)
-                                .republishHiddenService()
-                            TorMessagingService.getInstance(applicationContext).apply {
-                                refreshMailboxHost()
-                                onNetworkRestored()
-                            }
-                        } catch (_: Exception) {}
+                    val activeHandle = activeNet?.networkHandle ?: 0L
+                    if (activeHandle != 0L && activeHandle == lastAvailableNetworkHandle) {
+                        return
                     }
+                    lastAvailableNetworkHandle = activeHandle
+                    scheduleDebouncedHandover("onLost failover handle=$activeHandle")
                     return
                 }
                 lastAvailableNetworkHandle = 0L
+                handoverJob?.cancel()
                 Log.i(TAG, "📡 All internet networks lost → pausing Tor operations")
                 serviceScope.launch {
                     try {

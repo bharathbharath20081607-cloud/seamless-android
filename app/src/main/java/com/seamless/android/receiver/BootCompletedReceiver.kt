@@ -27,22 +27,29 @@ class BootCompletedReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
 
-        Log.i(TAG, "📱 Device boot completed — checking Tor state")
+        Log.i(TAG, "📱 System lifecycle event ($action) — checking Tor state")
 
         try {
-            TorPreferenceManager.init(context)
-            val savedMode = TorPreferenceManager.get(context)
+            com.seamless.android.ui.privacy.PrivacyPreferenceManager.init(context.applicationContext)
+            TorPreferenceManager.init(context.applicationContext)
+            val savedMode = TorPreferenceManager.get(context.applicationContext)
 
             if (savedMode == TorMode.ON) {
-                Log.i(TAG, "🧅 Tor was enabled before reboot — auto-starting TorForegroundService")
-                TorForegroundService.start(context)
+                Log.i(TAG, "🧅 Tor enabled — ensuring TorManager & TorForegroundService are active")
+                val app = context.applicationContext as? android.app.Application
+                if (app != null) {
+                    com.seamless.android.net.TorManager.init(app)
+                } else {
+                    TorForegroundService.start(context.applicationContext)
+                }
             } else {
                 Log.d(TAG, "Tor was disabled — skipping auto-start")
             }
             if (MeshForegroundService.isBackgroundEnabled(context)) {
-                Log.i(TAG, "📡 Auto-starting MeshForegroundService on boot")
+                Log.i(TAG, "📡 Auto-starting MeshForegroundService")
                 MeshForegroundService.start(context)
             }
         } catch (e: Exception) {

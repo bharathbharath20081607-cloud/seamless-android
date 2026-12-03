@@ -12,6 +12,8 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -49,6 +51,7 @@ class MailboxService private constructor(private val context: Context) {
         const val MESSAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000L // 7 days
         const val CLEANUP_INTERVAL_MS = 60 * 60 * 1000L // 1 hour
         private const val OWNER_REGISTRY_KEY = "tor_mailbox_owner_registry"
+        private const val OUTBOX_TOKENS_KEY = "tor_mailbox_outbox_tokens"
 
         @Volatile
         private var instance: MailboxService? = null
@@ -97,6 +100,7 @@ class MailboxService private constructor(private val context: Context) {
     // State
     private val isRunning = AtomicBoolean(false)
     private var httpServer: MailboxHttpServer? = null
+    private var httpExecutor: ExecutorService? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Stats
@@ -133,6 +137,7 @@ class MailboxService private constructor(private val context: Context) {
         val folder = recipientFolderId.trim().lowercase()
         if (folder.isBlank() || token.length < 32) return
         authorizedOutboxTokens[folder] = hashAccessToken(token)
+        persistAuthorizedOwners()
     }
 
     fun unregisterOwner(ownerId: String) {
@@ -171,7 +176,35 @@ class MailboxService private constructor(private val context: Context) {
             // Load persisted messages from Room into hot cache
             loadFromDatabase()
 
-            httpServer = MailboxHttpServer(MAILBOX_PORT).also { it.start() }
+            val pool = Executors.newFixedThreadPool(8) { r ->
+                Thread(r, "seamless-mailbox-http").apply { isDaemon = true }
+            }
+            httpExecutor = pool
+            httpServer = MailboxHttpServer(MAILBOX_PORT).also { server ->
+                server.setAsyncRunner(object : NanoHTTPD.AsyncRunner {
+                    private val running = java.util.Collections.synchronizedList(mutableListOf<NanoHTTPD.ClientHandler>())
+                    override fun closeAll() {
+                        ArrayList(running).forEach { runCatching { it.close() } }
+                    }
+                    override fun closed(clientHandler: NanoHTTPD.ClientHandler) {
+                        running.remove(clientHandler)
+                    }
+                    override fun exec(code: NanoHTTPD.ClientHandler) {
+                        if (running.size >= 32) {
+                            runCatching { code.close() }
+                            return
+                        }
+                        running.add(code)
+                        try {
+                            pool.execute(code)
+                        } catch (_: Exception) {
+                            running.remove(code)
+                            runCatching { code.close() }
+                        }
+                    }
+                })
+                server.start()
+            }
             isRunning.set(true)
 
             // Start cleanup loop
@@ -196,6 +229,8 @@ class MailboxService private constructor(private val context: Context) {
         try {
             httpServer?.stop()
             httpServer = null
+            httpExecutor?.shutdownNow()
+            httpExecutor = null
             scope.coroutineContext.cancelChildren()
             updateStats()
             Log.i(TAG, "🛑 Mailbox REST Service stopped")
@@ -278,7 +313,7 @@ class MailboxService private constructor(private val context: Context) {
             val uri = session.uri ?: return newErrorResponse(Response.Status.BAD_REQUEST, "No URI")
             val method = session.method
 
-            return try {
+            val resp = try {
                 when {
                     // Owner enrollment is local-only. A remote setup endpoint
                     // could otherwise let an attacker replace an owner's key.
@@ -302,11 +337,10 @@ class MailboxService private constructor(private val context: Context) {
                         handleDelete(session, parts[0], parts[1])
                     }
 
-                    // GET /api/health — Health check
+                    // GET /api/health — Minimal unversioned health check
                     method == Method.GET && uri == "/api/health" -> {
                         val json = JSONObject().apply {
                             put("status", "ok")
-                            put("version", "1.0")
                         }
                         newFixedLengthResponse(Response.Status.OK, "application/json", json.toString())
                     }
@@ -315,8 +349,12 @@ class MailboxService private constructor(private val context: Context) {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "REST error on $method ${redactUri(uri)}: ${e.message}")
-                newErrorResponse(Response.Status.INTERNAL_ERROR, "Server error: ${e.message}")
+                newErrorResponse(Response.Status.INTERNAL_ERROR, "Internal error")
             }
+            // Prevent keep-alive Slowloris holding and scrub host clock Date header
+            resp.addHeader("Connection", "close")
+            resp.addHeader("Date", "Thu, 01 Jan 1970 00:00:00 GMT")
+            return resp
         }
 
         /**
@@ -358,8 +396,9 @@ class MailboxService private constructor(private val context: Context) {
                     it.encryptedPayload.contentEquals(payload)
                 }
                 if (existing != null) {
+                    // Return uniform "stored" status to eliminate ciphertext-existence oracle
                     val json = JSONObject().apply {
-                        put("status", "already_stored")
+                        put("status", "stored")
                         put("fileId", existing.id)
                     }
                     return newFixedLengthResponse(Response.Status.OK, "application/json", json.toString())
@@ -464,11 +503,19 @@ class MailboxService private constructor(private val context: Context) {
         private fun readBody(session: IHTTPSession): ByteArray? {
             return try {
                 val contentLength = session.headers["content-length"]?.toLongOrNull() ?: return null
-                if (contentLength <= 0 || contentLength > MAX_REQUEST_BODY_SIZE) return null
-                val files = HashMap<String, String>()
-                session.parseBody(files)
-                // NanoHTTPD stores body in "postData" for raw POSTs
-                files["postData"]?.toByteArray() ?: session.inputStream?.readBytes()
+                if (contentLength <= 0L || contentLength > MAX_REQUEST_BODY_SIZE) return null
+                val targetLen = contentLength.toInt()
+                val input = session.inputStream ?: return null
+                val buf = ByteArray(targetLen)
+                var offset = 0
+                val deadlineMs = System.currentTimeMillis() + 10_000L
+                while (offset < targetLen) {
+                    if (System.currentTimeMillis() > deadlineMs) return null
+                    val read = input.read(buf, offset, targetLen - offset)
+                    if (read <= 0) return null
+                    offset += read
+                }
+                buf
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to read body: ${e.message}")
                 null
@@ -514,8 +561,8 @@ class MailboxService private constructor(private val context: Context) {
             if (pairwiseTokenHash != null) {
                 return MessageDigest.isEqual(pairwiseTokenHash, tokenHash)
             }
-            val deterministicToken = deriveContactOutboxToken(ownerId)
-            return MessageDigest.isEqual(hashAccessToken(deterministicToken), tokenHash)
+            // SECURITY: Never accept deterministic unkeyed hashes of public folderId
+            return false
         }
     }
 
@@ -636,6 +683,11 @@ class MailboxService private constructor(private val context: Context) {
                     })
                 }
                 secureIdentityState.storeSecureValue(OWNER_REGISTRY_KEY, registry.toString())
+                val outboxJson = JSONObject()
+                authorizedOutboxTokens.forEach { (folderId, hash) ->
+                    outboxJson.put(folderId, android.util.Base64.encodeToString(hash, android.util.Base64.NO_WRAP))
+                }
+                secureIdentityState.storeSecureValue(OUTBOX_TOKENS_KEY, outboxJson.toString())
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to persist mailbox owner registry: ${e.message}")
             }
@@ -645,25 +697,39 @@ class MailboxService private constructor(private val context: Context) {
     private fun loadAuthorizedOwners() {
         synchronized(ownerRegistryLock) {
             try {
-                val raw = secureIdentityState.getSecureValue(OWNER_REGISTRY_KEY) ?: return
-                val registry = JSONObject(raw)
-                val keys = registry.keys()
-                while (keys.hasNext()) {
-                    val ownerId = keys.next()
-                    val entry = registry.optJSONObject(ownerId)
-                    val encodedKey = entry?.optString("publicKey").orEmpty()
-                    val encodedTokenHash = entry?.optString("accessTokenHash").orEmpty()
-                    if (ownerId.isNotBlank() && encodedKey.isNotBlank() && encodedTokenHash.isNotBlank()) {
-                        authorizedOwners[ownerId] = OwnerRegistration(
-                            publicKey = android.util.Base64.decode(encodedKey, android.util.Base64.NO_WRAP),
-                            accessTokenHash = android.util.Base64.decode(
-                                encodedTokenHash,
-                                android.util.Base64.NO_WRAP
+                val raw = secureIdentityState.getSecureValue(OWNER_REGISTRY_KEY)
+                if (raw != null) {
+                    val registry = JSONObject(raw)
+                    val keys = registry.keys()
+                    while (keys.hasNext()) {
+                        val ownerId = keys.next()
+                        val entry = registry.optJSONObject(ownerId)
+                        val encodedKey = entry?.optString("publicKey").orEmpty()
+                        val encodedTokenHash = entry?.optString("accessTokenHash").orEmpty()
+                        if (ownerId.isNotBlank() && encodedKey.isNotBlank() && encodedTokenHash.isNotBlank()) {
+                            authorizedOwners[ownerId] = OwnerRegistration(
+                                publicKey = android.util.Base64.decode(encodedKey, android.util.Base64.NO_WRAP),
+                                accessTokenHash = android.util.Base64.decode(
+                                    encodedTokenHash,
+                                    android.util.Base64.NO_WRAP
+                                )
                             )
-                        )
+                        }
                     }
                 }
-                Log.i(TAG, "Restored ${authorizedOwners.size} mailbox owner registrations")
+                val rawOutbox = secureIdentityState.getSecureValue(OUTBOX_TOKENS_KEY)
+                if (rawOutbox != null) {
+                    val outboxJson = JSONObject(rawOutbox)
+                    val oKeys = outboxJson.keys()
+                    while (oKeys.hasNext()) {
+                        val folder = oKeys.next()
+                        val encodedHash = outboxJson.optString(folder)
+                        if (folder.isNotBlank() && encodedHash.isNotBlank()) {
+                            authorizedOutboxTokens[folder] = android.util.Base64.decode(encodedHash, android.util.Base64.NO_WRAP)
+                        }
+                    }
+                }
+                Log.i(TAG, "Restored ${authorizedOwners.size} mailbox owners & ${authorizedOutboxTokens.size} outbox tokens")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restore mailbox owner registry: ${e.message}")
             }

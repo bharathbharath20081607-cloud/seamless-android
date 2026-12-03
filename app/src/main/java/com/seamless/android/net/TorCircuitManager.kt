@@ -69,7 +69,7 @@ class TorCircuitManager private constructor(private val context: Context) {
         private const val TOR_SOCKET_BUFFER_BYTES = 262_144
         private const val LAN_SOCKET_BUFFER_BYTES = 524_288
         private const val STREAM_BUFFER_BYTES = 131_072
-        private const val HEDGE_STAGGER_MS = 1_800L
+        private const val HEDGE_STAGGER_MS = 6_500L
         // Mid-frame stall tolerance: this many consecutive read timeouts inside a
         // single frame are tolerated before the connection is declared broken.
         private const val MAX_MID_FRAME_STALLS = 3
@@ -90,6 +90,70 @@ class TorCircuitManager private constructor(private val context: Context) {
         fun getInstance(context: Context): TorCircuitManager {
             return instance ?: synchronized(this) {
                 instance ?: TorCircuitManager(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+
+    /**
+     * Typed SOCKS5 reply exception with Tor Proposal 304 Onion Service extended error
+     * classification (0xF0..0xF7) so callers can distinguish fatal invalid addresses,
+     * offline descriptors, and transient intro/rendezvous timeouts.
+     */
+    class TorSocksException(
+        val repCode: Int,
+        val isFatal: Boolean,
+        val isPeerOffline: Boolean,
+        message: String
+    ) : IOException(message) {
+        companion object {
+            const val REP_HS_DESC_NOT_FOUND = 0xF0
+            const val REP_HS_DESC_INVALID = 0xF1
+            const val REP_HS_INTRO_FAILED = 0xF2
+            const val REP_HS_REND_FAILED = 0xF3
+            const val REP_HS_MISSING_CLIENT_AUTH = 0xF4
+            const val REP_HS_WRONG_CLIENT_AUTH = 0xF5
+            const val REP_HS_BAD_ADDRESS = 0xF6
+            const val REP_HS_INTRO_TIMEOUT = 0xF7
+
+            fun fromReplyCode(rep: Int): TorSocksException {
+                return when (rep) {
+                    REP_HS_DESC_NOT_FOUND -> TorSocksException(
+                        rep, isFatal = false, isPeerOffline = true,
+                        message = "Tor HS descriptor not found (0xF0 — peer offline)"
+                    )
+                    REP_HS_DESC_INVALID -> TorSocksException(
+                        rep, isFatal = true, isPeerOffline = false,
+                        message = "Tor HS descriptor invalid (0xF1)"
+                    )
+                    REP_HS_INTRO_FAILED -> TorSocksException(
+                        rep, isFatal = false, isPeerOffline = false,
+                        message = "Tor HS introduction failed (0xF2 — stale intro or clock skew)"
+                    )
+                    REP_HS_REND_FAILED -> TorSocksException(
+                        rep, isFatal = false, isPeerOffline = false,
+                        message = "Tor HS rendezvous failed (0xF3)"
+                    )
+                    REP_HS_MISSING_CLIENT_AUTH -> TorSocksException(
+                        rep, isFatal = true, isPeerOffline = false,
+                        message = "Tor HS missing client authorization (0xF4)"
+                    )
+                    REP_HS_WRONG_CLIENT_AUTH -> TorSocksException(
+                        rep, isFatal = true, isPeerOffline = false,
+                        message = "Tor HS wrong client authorization (0xF5)"
+                    )
+                    REP_HS_BAD_ADDRESS -> TorSocksException(
+                        rep, isFatal = true, isPeerOffline = false,
+                        message = "Tor HS invalid .onion address (0xF6)"
+                    )
+                    REP_HS_INTRO_TIMEOUT -> TorSocksException(
+                        rep, isFatal = false, isPeerOffline = false,
+                        message = "Tor HS introduction timed out (0xF7)"
+                    )
+                    else -> TorSocksException(
+                        rep, isFatal = false, isPeerOffline = false,
+                        message = "Tor SOCKS5 connect failed (rep=0x${rep.toString(16)})"
+                    )
+                }
             }
         }
     }
@@ -786,14 +850,22 @@ class TorCircuitManager private constructor(private val context: Context) {
         maxAttempts: Int = 2
     ): Socket? {
         val torProxy = TorManager.currentBestSocksAddress(context) ?: return null
+        val isolationToken = "exp-${canonicalKey.substringBefore(":")}"
         var lastError: Exception? = null
         repeat(maxAttempts) { attempt ->
             var pendingSocket: Socket? = null
             try {
-                return openSocksSocket(canonicalKey, torProxy) { pendingSocket = it }
+                return openIsolatedSocksSocket(canonicalKey, torProxy, isolationToken) { pendingSocket = it }
             } catch (e: CancellationException) {
                 try { pendingSocket?.close() } catch (_: Exception) {}
                 throw e
+            } catch (e: TorSocksException) {
+                try { pendingSocket?.close() } catch (_: Exception) {}
+                lastError = e
+                if (e.isFatal || e.isPeerOffline) throw e
+                if (attempt + 1 < maxAttempts) {
+                    delay(500L)
+                }
             } catch (e: Exception) {
                 try { pendingSocket?.close() } catch (_: Exception) {}
                 lastError = e
@@ -843,7 +915,7 @@ class TorCircuitManager private constructor(private val context: Context) {
                 when (greetingResp[1].toInt() and 0xFF) {
                     0x02 -> {
                         val user = "s-iso".toByteArray(Charsets.US_ASCII)
-                        val pass = isolationToken.take(64).toByteArray(Charsets.US_ASCII)
+                        val pass = isolationToken.take(128).toByteArray(Charsets.US_ASCII)
                         val authPkt = ByteArray(3 + user.size + pass.size)
                         authPkt[0] = 0x01
                         authPkt[1] = user.size.toByte()
@@ -880,8 +952,11 @@ class TorCircuitManager private constructor(private val context: Context) {
                 val rVer = replyHdr[0].toInt() and 0xFF
                 val rep = replyHdr[1].toInt() and 0xFF
                 val atyp = replyHdr[3].toInt() and 0xFF
-                if (rVer != 0x05 || rep != 0x00) {
-                    throw IOException("Tor SOCKS5 connect failed (rep=$rep)")
+                if (rVer != 0x05) {
+                    throw IOException("Invalid SOCKS5 reply version: $rVer")
+                }
+                if (rep != 0x00) {
+                    throw TorSocksException.fromReplyCode(rep)
                 }
                 when (atyp) {
                     0x01 -> readExact(ins, 6)
@@ -942,6 +1017,13 @@ class TorCircuitManager private constructor(private val context: Context) {
             } catch (e: Throwable) {
                 runCatching { pendingRef.get()?.close() }
                 errors[slot] = e
+                // On Proposal 304 fatal (0xF1/F4/F5/F6) or peer-offline (0xF0) errors,
+                // fail fast immediately without launching a redundant second hedge circuit.
+                if (e is TorSocksException && (e.isFatal || e.isPeerOffline)) {
+                    winner.completeExceptionally(e)
+                    startSecondDial.complete(Unit)
+                    return
+                }
                 if (slot == 1) startSecondDial.complete(Unit)
                 if (finishedCount.incrementAndGet() >= 2) {
                     winner.completeExceptionally(errors[2] ?: errors[1] ?: e)
@@ -949,16 +1031,21 @@ class TorCircuitManager private constructor(private val context: Context) {
             }
         }
 
-        val job1 = launch { runDialAttempt(1, "pri-${canonicalKey.take(20)}", pending1) }
+        val job1 = launch { runDialAttempt(1, "pri-${canonicalKey.substringBefore(":")}", pending1) }
         val job2 = launch {
             withTimeoutOrNull(HEDGE_STAGGER_MS) { startSecondDial.await() }
-            if (!isActive || winner.isCompleted) {
-                if (finishedCount.incrementAndGet() >= 2 && !winner.isCompleted) {
+            val err1 = errors[1]
+            if (!isActive || winner.isCompleted ||
+                (err1 is TorSocksException && (err1.isFatal || err1.isPeerOffline))
+            ) {
+                if (!winner.isCompleted && err1 != null) {
+                    winner.completeExceptionally(err1)
+                } else if (finishedCount.incrementAndGet() >= 2 && !winner.isCompleted) {
                     winner.completeExceptionally(errors[1] ?: IOException("Hedged SOCKS dial cancelled"))
                 }
                 return@launch
             }
-            val hdgToken = "hdg-${hedgeIsolationCounter.incrementAndGet()}"
+            val hdgToken = "hdg-${hedgeIsolationCounter.incrementAndGet()}-${canonicalKey.substringBefore(":").take(32)}"
             runDialAttempt(2, hdgToken, pending2)
         }
 
@@ -1024,6 +1111,15 @@ class TorCircuitManager private constructor(private val context: Context) {
             if (existing != null) {
                 Log.d(TAG, "Outbound dial to $canonicalKey failed after incoming circuit established (${e.message}); keeping active circuit")
                 existing
+            } else if (e is TorSocksException && e.isFatal) {
+                Log.e(TAG, "Fatal Tor SOCKS error for $canonicalKey (rep=0x${e.repCode.toString(16)}): ${e.message} — aborting reconnect loop")
+                mutex.withLock {
+                    reconnectJobs.remove(canonicalKey)?.cancel()
+                    placeholder.lastError = e.message
+                    placeholder.state = ConnectionState.FAILED
+                    updateStateFlow()
+                }
+                null
             } else {
                 Log.e(TAG, "Failed to connect to $canonicalKey: ${e.message}")
                 placeholder.lastError = e.message
@@ -1123,6 +1219,9 @@ class TorCircuitManager private constructor(private val context: Context) {
     fun hasActiveBulkConnection(onionAddress: String): Boolean =
         activeBulkConnection(canonicalizePeerKey(onionAddress)) != null
 
+    fun isBulkDialActive(onionAddress: String): Boolean =
+        bulkDials[canonicalizePeerKey(onionAddress)]?.isActive == true
+
     fun getActiveBulkConnectionId(onionAddress: String): String? =
         activeBulkConnection(canonicalizePeerKey(onionAddress))?.connectionId
 
@@ -1161,7 +1260,7 @@ class TorCircuitManager private constructor(private val context: Context) {
             val useLan = lanSock != null
             sock = lanSock ?: run {
                 val torProxy = TorManager.currentBestSocksAddress(context) ?: return null
-                openIsolatedSocksSocket(canonicalKey, torProxy, "bulk-${canonicalKey.take(18)}")
+                openIsolatedSocksSocket(canonicalKey, torProxy, "bulk-${canonicalKey.substringBefore(":")}")
             }
             val now = System.currentTimeMillis()
             val established = createOutboundConnection(canonicalKey, sock, now, isLanBypass = useLan)
@@ -1601,18 +1700,59 @@ class TorCircuitManager private constructor(private val context: Context) {
     }
 
     /**
+     * Immediately closes and evicts all active local LAN bypass sockets (both Express and Bulk)
+     * when Strict Tor Mode is enabled at runtime.
+     */
+    suspend fun closeAllLanBypassConnections(): Int {
+        val handlesToClose = mutableListOf<Triple<Socket?, DataInputStream?, DataOutputStream?>>()
+        var closedCount = 0
+        mutex.withLock {
+            for ((key, conn) in connections.entries.toList()) {
+                if (conn.isLanBypass) {
+                    handlesToClose.add(detachConnectionHandles(conn))
+                    conn.state = ConnectionState.DISCONNECTED
+                    connections.remove(key, conn)
+                    closedCount++
+                }
+            }
+            for ((key, bulkConn) in bulkConnections.entries.toList()) {
+                if (bulkConn.isLanBypass) {
+                    handlesToClose.add(detachConnectionHandles(bulkConn))
+                    bulkConn.state = ConnectionState.DISCONNECTED
+                    bulkConnections.remove(key, bulkConn)
+                    closedCount++
+                }
+            }
+            if (closedCount > 0) updateStateFlow()
+        }
+        handlesToClose.forEach { closeDetachedHandles(it) }
+        if (closedCount > 0) {
+            Log.i(TAG, "🛡️ Closed $closedCount Phantom-LAN bypass socket(s) for Strict Tor Mode")
+        }
+        return closedCount
+    }
+
+    /**
      * Cleanup resources
      */
     fun destroy() {
         healthCheckJob?.cancel()
-        scope.launch { disconnectAll() }
-
         networkCallback?.let {
             val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             try {
                 connectivityManager.unregisterNetworkCallback(it)
             } catch (e: Exception) {
                 // Ignore
+            }
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                disconnectAll()
+            } finally {
+                if (instance === this@TorCircuitManager) {
+                    instance = null
+                }
+                scope.cancel()
             }
         }
     }

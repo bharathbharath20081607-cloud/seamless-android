@@ -106,11 +106,12 @@ class PhantomLanBridge(
     private val seenNonces = LinkedHashSet<String>()
 
     fun start() {
-        if (!running.compareAndSet(false, true)) return
         if (isStrictTorOnly()) {
             verifiedEndpoints.clear()
-            Log.i(TAG, "Phantom-LAN standby — strict Tor-only privacy mode is active")
+            Log.i(TAG, "Phantom-LAN disabled — strict Tor-only privacy mode is active")
+            return
         }
+        if (!running.compareAndSet(false, true)) return
 
         try {
             val server = ServerSocket(0).apply {
@@ -297,9 +298,8 @@ class PhantomLanBridge(
         val contacts = contactManager.getAllContacts()
         for (contact in contacts) {
             if (contact.requiresRendezvous()) continue
-            if (contact.effectiveTrustState() == TorContactTrustState.BLOCKED ||
-                contact.effectiveTrustState() == TorContactTrustState.KEY_CHANGED
-            ) continue
+            // SECURITY: Only emit/accept LAN beacons for explicitly VERIFIED contacts with a known 64-hex key
+            if (contact.effectiveTrustState() != TorContactTrustState.VERIFIED) continue
             val keys = getOrDerivePairwiseKeys(contact.publicKey) ?: continue
             val packetBytes = sealBeaconPacket(keys.txKey, tcpPort) ?: continue
             for (bcast in broadcastAddresses) {
@@ -354,16 +354,20 @@ class PhantomLanBridge(
         val contacts = contactManager.getAllContacts()
         for (contact in contacts) {
             if (contact.requiresRendezvous()) continue
-            if (contact.effectiveTrustState() == TorContactTrustState.BLOCKED ||
-                contact.effectiveTrustState() == TorContactTrustState.KEY_CHANGED
-            ) continue
+            // SECURITY: Only emit/accept LAN beacons for explicitly VERIFIED contacts with a known 64-hex key
+            if (contact.effectiveTrustState() != TorContactTrustState.VERIFIED) continue
             val keys = getOrDerivePairwiseKeys(contact.publicKey) ?: continue
             val plain = openBeaconPacket(keys.rxKey, nonce, ciphertext) ?: continue
             if (plain.size != PLAINTEXT_BYTES) continue
 
+            var magicOk = true
             for (i in BEACON_MAGIC.indices) {
-                if (plain[i] != BEACON_MAGIC[i]) return
+                if (plain[i] != BEACON_MAGIC[i]) {
+                    magicOk = false
+                    break
+                }
             }
+            if (!magicOk) continue
             val bb = ByteBuffer.wrap(plain, BEACON_MAGIC.size, PLAINTEXT_BYTES - BEACON_MAGIC.size)
             val peerPort = bb.short.toInt() and 0xFFFF
             bb.short // reserved flags

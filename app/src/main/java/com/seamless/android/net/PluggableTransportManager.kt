@@ -37,28 +37,59 @@ class PluggableTransportManager private constructor(private val context: Context
         private const val KEY_AUTO_ENABLED = "auto_detection_enabled"
         private const val KEY_CUSTOM_BRIDGES = "custom_bridges"
 
-        // Default obfs4 bridges (from Tor Browser's built-in bridges)
-        // These are public bridges that are regularly refreshed
+        // Verified fallback obfs4 bridges matching Briar onionwrapper-core (bridges-d-zz)
         private val DEFAULT_OBFS4_BRIDGES = listOf(
-            "obfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24anYXiJD3QP2HgTAKQQALpAX4MhbkqFvaeeTetNRtUTFWFJ3mA iat-mode=0",
-            "obfs4 38.229.1.78:80 C8CBDB2464FC9804A69105437531027A2D03B3EE cert=Hmyfd2ev46gGY7NoVxA9ngrPF2zCZtzskRTzoWXbxNkzeVnGFPWmrTtILRyqCTjHR+s9dg iat-mode=0",
-            "obfs4 37.218.245.14:38224 D9A82D2F9C2F65A18407B1D2B764F130847F8B5D cert=bjRaMrr1BRiAW8IE9U5z27fQaYgOhX1UCmOpg2pFpoMvo7krje64BztaofUza2FT1TKYIw iat-mode=0",
+            "obfs4 192.95.36.142:443 CDF2E852BF539B82BD10E27E9115A31734E378C2 cert=qUVQ0srL1JI/vO6V6m/24anYXiJD3QP2HgzUKQtQ7GRqqUvs7P+tG43RtAqdhLOALP7DJQ iat-mode=1",
+            "obfs4 37.218.245.14:38224 D9A82D2F9C2F65A18407B1D2B764F130847F8B5D cert=bjRaMrr1BRiAW8IE9U5z27fQaYgOhX1UCmOpg2pFpoMvo6ZgQMzLsaTzzQNTlm7hNcb+Sg iat-mode=0",
+            "obfs4 85.31.186.98:443 011F2599C0E9B27EE74B353155E244813763C3E5 cert=ayq0XzCwhpdysn5o0EyDUbmSOx3X/oTEbzDMvczHOdBJKlvIdHHLJGkZARtT4dcBFArPPg iat-mode=0"
         )
 
-        // Meek bridge (Azure CDN)
+        // Verified fallback meek_lite bridge matching Briar onionwrapper-core (bridges-m-zz, CDN77)
         private val DEFAULT_MEEK_BRIDGES = listOf(
-            "meek_lite 192.0.2.18:80 BE776A53492E1E044A26F17306E1BC46A55A1625 url=https://meek.azureedge.net/ front=ajax.aspnetcdn.com"
+            "meek_lite 192.0.2.20:80 url=https://1314488750.rsc.cdn77.org front=www.phpmyadmin.net utls=HelloRandomizedALPN"
         )
 
-        // WebTunnel HTTPS bridges (camouflage as normal HTTPS web requests)
-        private val DEFAULT_WEBTUNNEL_BRIDGES = listOf(
-            "webtunnel [2001:db8:3398:b43a:8c38:5b64:48ef:90aa]:443 935D418A13825285C3A2067847E4D3E1E55A029A url=https://wt.bridges.torproject.org/ ver=0.0.1"
-        )
+        // WebTunnel bridges must be user-supplied (never ship RFC 3849 documentation IPv6 placeholders)
+        private val DEFAULT_WEBTUNNEL_BRIDGES = emptyList<String>()
 
-        // Snowflake configuration (via bundled liblyrebird.so — avoid defunct stun.ekiga.net)
+        // Verified fallback Snowflake bridges matching Briar onionwrapper-core (bridges-s-zz, CDN77 + uncensored STUN)
         private val DEFAULT_SNOWFLAKE_BRIDGES = listOf(
-            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://snowflake-broker.torproject.net.global.prod.fastly.net/ front=cdn.sstatic.net ice=stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478 utls-imitate=hellorandomizedalpn"
+            "snowflake 192.0.2.4:80 8838024498816A039FCBBAB14E6F40A0843051FA fingerprint=8838024498816A039FCBBAB14E6F40A0843051FA url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.antisip.com:3478,stun:stun.epygi.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.mixvoip.com:3478,stun:stun.nextcloud.com:3478,stun:stun.bethesda.net:3478,stun:stun.nextcloud.com:443 utls-imitate=hellorandomizedalpn",
+            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.antisip.com:3478,stun:stun.epygi.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.mixvoip.com:3478,stun:stun.nextcloud.com:3478,stun:stun.bethesda.net:3478,stun:stun.nextcloud.com:443 utls-imitate=hellorandomizedalpn"
         )
+
+        /**
+         * Sanitizes a bridge line, stripping any redundant leading "Bridge " prefix and rejecting
+         * control-port injection characters (\r, \n, quotes).
+         */
+        fun sanitizeBridgeLine(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > 1024) return null
+            if (trimmed.any { it == '\r' || it == '\n' || it == '"' || it.code < 0x20 }) return null
+            val stripped = trimmed.replace(Regex("^(?i:bridge\\s+)+"), "").trim()
+            if (stripped.isEmpty() || !stripped.contains(' ')) return null
+            return stripped
+        }
+
+        /**
+         * Returns a sanitized bridge line prefixed with a single "Bridge " keyword suitable
+         * for onionwrapper's TorControlConnection.setConf(Collection) (`enableBridges`).
+         */
+        fun normalizeBridgeLineForControlPort(raw: String): String? {
+            val clean = sanitizeBridgeLine(raw) ?: return null
+            return "Bridge $clean"
+        }
+
+        private fun loadBundledBridges(resourceName: String, maxCount: Int = 6): List<String> {
+            return runCatching {
+                val stream = PluggableTransportManager::class.java.classLoader
+                    ?.getResourceAsStream(resourceName)
+                    ?: return emptyList()
+                stream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.mapNotNull(::sanitizeBridgeLine).distinct().take(maxCount).toList()
+                }
+            }.getOrDefault(emptyList())
+        }
 
         @Volatile
         private var instance: PluggableTransportManager? = null
@@ -134,7 +165,7 @@ class PluggableTransportManager private constructor(private val context: Context
     }
 
     fun setCustomBridges(lines: List<String>) {
-        val cleaned = lines.map { it.trim() }.filter { it.isNotEmpty() }.take(16)
+        val cleaned = lines.mapNotNull(::sanitizeBridgeLine).distinct().take(16)
         prefs.edit().putString(KEY_CUSTOM_BRIDGES, cleaned.joinToString("\n")).apply()
         val current = _currentStrategy.value
         if (cleaned.isNotEmpty() || current != CensorshipDetector.TransportStrategy.VANILLA) {
@@ -144,7 +175,7 @@ class PluggableTransportManager private constructor(private val context: Context
 
     fun getCustomBridges(): List<String> {
         val raw = prefs.getString(KEY_CUSTOM_BRIDGES, null).orEmpty()
-        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        return raw.lineSequence().mapNotNull(::sanitizeBridgeLine).distinct().toList()
     }
 
     /**
@@ -154,6 +185,9 @@ class PluggableTransportManager private constructor(private val context: Context
         _currentStrategy.value = strategy
         val customBridges = getCustomBridges()
         val lyrebirdPath = findPtBinary("lyrebird") ?: findPtBinary("obfs4proxy")
+        val bundledObfs4 = loadBundledBridges("bridges-d-zz", maxCount = 6).ifEmpty { DEFAULT_OBFS4_BRIDGES }
+        val bundledMeek = loadBundledBridges("bridges-m-zz", maxCount = 4).ifEmpty { DEFAULT_MEEK_BRIDGES }
+        val bundledSnowflake = loadBundledBridges("bridges-s-zz", maxCount = 4).ifEmpty { DEFAULT_SNOWFLAKE_BRIDGES }
 
         val config = when (strategy) {
             CensorshipDetector.TransportStrategy.VANILLA -> {
@@ -175,25 +209,28 @@ class PluggableTransportManager private constructor(private val context: Context
             CensorshipDetector.TransportStrategy.OBFS4 -> {
                 TransportConfig(
                     strategy = strategy,
-                    bridges = customBridges.ifEmpty { DEFAULT_OBFS4_BRIDGES },
+                    bridges = customBridges.ifEmpty { bundledObfs4 },
                     ptBinaryPath = lyrebirdPath,
                     extraArgs = mapOf("TunnelMode" to "obfs4")
                 )
             }
 
             CensorshipDetector.TransportStrategy.WEBTUNNEL -> {
+                val webtunnelCustom = customBridges.filter { it.startsWith("webtunnel ", ignoreCase = true) }
+                val effectiveBridges = webtunnelCustom.ifEmpty { customBridges.ifEmpty { bundledSnowflake } }
+                val effectiveStrategy = if (webtunnelCustom.isNotEmpty()) strategy else CensorshipDetector.TransportStrategy.SNOWFLAKE
                 TransportConfig(
-                    strategy = strategy,
-                    bridges = customBridges.ifEmpty { DEFAULT_WEBTUNNEL_BRIDGES },
+                    strategy = effectiveStrategy,
+                    bridges = effectiveBridges,
                     ptBinaryPath = lyrebirdPath,
-                    extraArgs = mapOf("TunnelMode" to "webtunnel")
+                    extraArgs = mapOf("TunnelMode" to if (webtunnelCustom.isNotEmpty()) "webtunnel" else "snowflake")
                 )
             }
 
             CensorshipDetector.TransportStrategy.MEEK_LITE -> {
                 TransportConfig(
                     strategy = strategy,
-                    bridges = customBridges.ifEmpty { DEFAULT_MEEK_BRIDGES },
+                    bridges = customBridges.ifEmpty { bundledMeek },
                     ptBinaryPath = lyrebirdPath,
                     extraArgs = mapOf("TunnelMode" to "meek_lite")
                 )
@@ -203,14 +240,9 @@ class PluggableTransportManager private constructor(private val context: Context
                 val snowflakePath = lyrebirdPath ?: findPtBinary("snowflake-client")
                 TransportConfig(
                     strategy = strategy,
-                    bridges = customBridges.ifEmpty { DEFAULT_SNOWFLAKE_BRIDGES },
+                    bridges = customBridges.ifEmpty { bundledSnowflake },
                     ptBinaryPath = snowflakePath,
-                    extraArgs = mapOf(
-                        "TunnelMode" to "snowflake",
-                        "BrokerURL" to "https://snowflake-broker.torproject.net.global.prod.fastly.net/",
-                        "FrontDomains" to "cdn.sstatic.net",
-                        "ICEAddresses" to "stun:stun.l.google.com:19302"
-                    )
+                    extraArgs = mapOf("TunnelMode" to "snowflake")
                 )
             }
         }
@@ -270,9 +302,9 @@ class PluggableTransportManager private constructor(private val context: Context
         val sb = StringBuilder()
         sb.appendLine("UseBridges 1")
 
-        // Add bridge lines
+        // Add sanitized bridge lines (single "Bridge " prefix)
         for (bridge in config.bridges) {
-            sb.appendLine("Bridge $bridge")
+            normalizeBridgeLineForControlPort(bridge)?.let { sb.appendLine(it) }
         }
 
         // Add client transport plugin if needed

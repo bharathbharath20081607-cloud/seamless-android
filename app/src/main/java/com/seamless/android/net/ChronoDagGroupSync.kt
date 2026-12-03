@@ -21,12 +21,25 @@ import java.security.SecureRandom
  */
 class ChronoDagGroupSync {
 
+    enum class DagAcceptStatus {
+        ACCEPTED_NEW,
+        DUPLICATE,
+        REJECTED
+    }
+
     companion object {
         const val MAX_DAG_EVENTS_PER_GROUP = 200
         const val MAX_HEADS = 8
         const val MAX_OFFER_IDS = 48
         const val MAX_REQUEST_IDS = 24
         const val MAX_SYNC_BATCH_JSON_BYTES = 2_400
+
+        private val PROTECTED_MEMBERSHIP_TYPES = setOf(
+            "member_added",
+            "member_removed",
+            "leave",
+            "admin_promote"
+        )
 
         private const val SIGN_DOMAIN = "SeamlessChronoDag/v1"
         private const val EPOCH_COMMIT_DOMAIN = "SeamlessEpochCommit/v1"
@@ -426,25 +439,30 @@ class ChronoDagGroupSync {
     fun acceptRemoteEvent(
         event: SignedDagEvent,
         expectedPinnedKey: String? = null
-    ): Boolean = synchronized(lock) {
-        if (event.groupId in tombstonedGroups) return false
-        if (!verifySignature(event)) return false
+    ): Boolean = acceptRemoteEventDetailed(event, expectedPinnedKey) == DagAcceptStatus.ACCEPTED_NEW
+
+    fun acceptRemoteEventDetailed(
+        event: SignedDagEvent,
+        expectedPinnedKey: String? = null
+    ): DagAcceptStatus = synchronized(lock) {
+        if (event.groupId in tombstonedGroups) return DagAcceptStatus.REJECTED
+        if (!verifySignature(event)) return DagAcceptStatus.REJECTED
         val expectedNormalized = expectedPinnedKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         if (expectedNormalized != null && !expectedNormalized.equals(event.authorSigningPubKey, ignoreCase = true)) {
-            return false
+            return DagAcceptStatus.REJECTED
         }
         val snap = groups.getOrPut(event.groupId) { GroupDagSnapshot(groupId = event.groupId) }
         val normalizedAuthor = event.authorOnion.trim().lowercase()
         val existingPinned = snap.pinnedSigningKeys[normalizedAuthor]
         if (existingPinned != null && !existingPinned.equals(event.authorSigningPubKey, ignoreCase = true)) {
-            return false
+            return DagAcceptStatus.REJECTED
         }
         if (snap.events.containsKey(event.eventId) || event.eventId in snap.scrubbedEventIds) {
-            return false
+            return DagAcceptStatus.DUPLICATE
         }
         snap.pinnedSigningKeys[normalizedAuthor] = event.authorSigningPubKey.trim().lowercase()
         recordEventLocked(snap, event)
-        true
+        DagAcceptStatus.ACCEPTED_NEW
     }
 
     private fun recordEventLocked(snap: GroupDagSnapshot, event: SignedDagEvent) {
@@ -458,9 +476,13 @@ class ChronoDagGroupSync {
             snap.heads.remove(first)
         }
         while (snap.events.size > MAX_DAG_EVENTS_PER_GROUP) {
-            val oldest = snap.events.entries.firstOrNull()?.key ?: break
-            snap.events.remove(oldest)
-            snap.heads.remove(oldest)
+            // Preserve membership/admin events from eviction so offline members always converge on kicks/roles
+            val evictKey = snap.events.entries
+                .firstOrNull { it.value.type !in PROTECTED_MEMBERSHIP_TYPES }?.key
+                ?: snap.events.entries.firstOrNull()?.key
+                ?: break
+            snap.events.remove(evictKey)
+            snap.heads.remove(evictKey)
         }
     }
 

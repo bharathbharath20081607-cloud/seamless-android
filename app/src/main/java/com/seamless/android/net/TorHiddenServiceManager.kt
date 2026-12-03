@@ -6,6 +6,8 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.ServerSocket
 import java.net.SocketException
@@ -69,6 +71,7 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
     val statusFlow: StateFlow<HiddenServiceStatus> = _status.asStateFlow()
     
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val lifecycleMutex = Mutex()
     private val isRunning = AtomicBoolean(false)
     private var serverJob: Job? = null
     private var serverSocket: ServerSocket? = null
@@ -112,6 +115,7 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
      * that other devices can connect to.
      */
     suspend fun start(): Boolean = withContext(Dispatchers.IO) {
+        lifecycleMutex.withLock {
         if (isRunning.get()) {
             Log.d(TAG, "Hidden service already running")
             return@withContext true
@@ -133,6 +137,7 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
             torDaemonManager = daemonManager
             
             // Start observing daemon status
+            daemonStatusJob?.cancel()
             daemonStatusJob = scope.launch {
                 daemonManager.statusFlow.collect { daemonStatus ->
                     val endpoint = daemonStatus.onionAddress
@@ -148,7 +153,7 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
                                     onionAddress = endpoint,
                                     torConnected = true
                                 )
-                                Log.i(TAG, "🧅 Hidden service running: $endpoint")
+                                Log.i(TAG, "🧅 Hidden service running: ${endpoint.take(12)}...onion")
                             } else {
                                 _status.value = _status.value.copy(
                                     state = HiddenServiceState.WAITING_FOR_TOR,
@@ -192,10 +197,12 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
                 daemonStatusJob?.cancel()
                 daemonStatusJob = null
                 serverJob?.cancel()
+                serverJob = null
                 try {
                     serverSocket?.close()
                 } catch (_: Exception) {
                 }
+                serverSocket = null
                 _status.value = HiddenServiceStatus(
                     state = HiddenServiceState.ERROR,
                     error = daemonError
@@ -209,10 +216,12 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
         } catch (e: Exception) {
             isRunning.set(false)
             serverJob?.cancel()
+            serverJob = null
             try {
                 serverSocket?.close()
             } catch (_: Exception) {
             }
+            serverSocket = null
             Log.e(TAG, "Failed to start hidden service: ${e.message}", e)
             _status.value = HiddenServiceStatus(
                 state = HiddenServiceState.ERROR,
@@ -220,38 +229,42 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
             )
             false
         }
+        }
     }
     
     /**
-     * Stop the hidden service
+     * Stop the hidden service cleanly (serialized against start() so daemon stop never races startup).
      */
-    fun stop() {
-        if (!isRunning.get()) return
-        
-        isRunning.set(false)
-        
-        // Cancel status observation
-        daemonStatusJob?.cancel()
-        daemonStatusJob = null
-        
-        // Cancel server job
-        serverJob?.cancel()
-        
-        try {
-            serverSocket?.close()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error closing server socket: ${e.message}")
+    suspend fun stop() = withContext(Dispatchers.IO) {
+        lifecycleMutex.withLock {
+            if (!isRunning.get() && torDaemonManager == null && serverSocket == null) return@withLock
+
+            isRunning.set(false)
+
+            // Cancel status observation
+            daemonStatusJob?.cancel()
+            daemonStatusJob = null
+
+            // Close server socket first so accept() unblocks immediately, then await serverJob
+            val sockToClose = serverSocket
+            serverSocket = null
+            try {
+                sockToClose?.close()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error closing server socket: ${e.message}")
+            }
+            val jobToCancel = serverJob
+            serverJob = null
+            runCatching { jobToCancel?.cancelAndJoin() }
+
+            // Stop Tor daemon synchronously under lifecycleMutex
+            val daemonToStop = torDaemonManager
+            torDaemonManager = null
+            runCatching { daemonToStop?.stop() }
+
+            _status.value = HiddenServiceStatus(state = HiddenServiceState.STOPPED)
+            Log.i(TAG, "Hidden service stopped")
         }
-        
-        // Stop Tor daemon (capture reference BEFORE clearing torDaemonManager)
-        val daemonToStop = torDaemonManager
-        serverSocket = null
-        torDaemonManager = null
-        scope.launch {
-            daemonToStop?.stop()
-        }
-        _status.value = HiddenServiceStatus(state = HiddenServiceState.STOPPED)
-        Log.i(TAG, "Hidden service stopped")
     }
     
     /**
@@ -300,9 +313,10 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
             var rebindDelayMs = 500L
 
             while (isActive && isRunning.get()) {
+                val srv = serverSocket ?: break
                 try {
                     val clientSocket = withContext(Dispatchers.IO) {
-                        serverSocket?.accept()
+                        srv.accept()
                     }
                     rebindDelayMs = 500L
 
@@ -388,8 +402,17 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
      * Cleanup resources
      */
     fun destroy() {
-        stop()
-        scope.cancel()
-        instance = null
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                withContext(NonCancellable) {
+                    stop()
+                }
+            } finally {
+                if (instance === this@TorHiddenServiceManager) {
+                    instance = null
+                }
+                scope.cancel()
+            }
+        }
     }
 }

@@ -91,11 +91,11 @@ class CensorshipDetector private constructor(private val context: Context) {
     // Countries known to block Tor (OONI-derived, updated periodically)
     // Source: https://ooni.org/data/
     private val COUNTRIES_BLOCKING_TOR = mapOf(
-        // Heavy Tor blocking — use WebTunnel/Snowflake/obfs4 without probing directory authorities
-        "CN" to TransportStrategy.WEBTUNNEL,    // China — GFW deep DPI, HTTPS WebTunnel
+        // Heavy Tor blocking — use Snowflake/obfs4 bundled in onionwrapper without probing directory authorities
+        "CN" to TransportStrategy.SNOWFLAKE,    // China — GFW deep DPI, Snowflake via CDN77
         "IR" to TransportStrategy.SNOWFLAKE,    // Iran — aggressive blocking
         "RU" to TransportStrategy.OBFS4,        // Russia — DPI-based blocking
-        "TM" to TransportStrategy.WEBTUNNEL,    // Turkmenistan — near-total internet control
+        "TM" to TransportStrategy.SNOWFLAKE,    // Turkmenistan — near-total internet control
         "BY" to TransportStrategy.OBFS4,        // Belarus — DPI blocking
 
         // Moderate Tor blocking — obfs4 usually works
@@ -160,6 +160,21 @@ class CensorshipDetector private constructor(private val context: Context) {
             return result
         }
 
+        // Avoid leaking clearnet TCP probes to Tor directory authorities when country is unknown
+        // (e.g., SIM-less tablets in censored regions). Default to VANILLA without probing DA IPs;
+        // explicit forceRedetect() can still probe if the user requests active network detection.
+        if (country == "UNKNOWN") {
+            Log.i(TAG, "🌍 Country unknown — skipping clearnet Tor DA probe and defaulting to VANILLA")
+            val result = DetectionResult(
+                strategy = TransportStrategy.VANILLA,
+                countryCode = country,
+                vanillaBlocked = false,
+                probeLatencyMs = 0
+            )
+            _detectionResult.value = result
+            return result
+        }
+
         // No country heuristic — probe connectivity
         // PRODUCTION FIX: First check if we have any internet at all.
         // If there is NO internet, we should NOT assume censorship.
@@ -219,9 +234,9 @@ class CensorshipDetector private constructor(private val context: Context) {
     private suspend fun probeVanillaTor(): Boolean = withContext(Dispatchers.IO) {
         for ((host, port) in TOR_DIRECTORY_AUTHORITIES) {
             try {
-                val socket = Socket()
-                socket.connect(InetSocketAddress(host, port), VANILLA_PROBE_TIMEOUT_MS)
-                socket.close()
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), VANILLA_PROBE_TIMEOUT_MS)
+                }
                 Log.d(TAG, "✅ Vanilla Tor reachable via $host:$port")
                 return@withContext true
             } catch (e: Exception) {
@@ -297,9 +312,9 @@ class CensorshipDetector private constructor(private val context: Context) {
     private suspend fun probeInternetConnectivity(): Boolean = withContext(Dispatchers.IO) {
         for ((host, port) in INTERNET_PROBE_HOSTS) {
             try {
-                val socket = Socket()
-                socket.connect(InetSocketAddress(host, port), INTERNET_PROBE_TIMEOUT_MS)
-                socket.close()
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), INTERNET_PROBE_TIMEOUT_MS)
+                }
                 Log.d(TAG, "✅ Internet reachable via $host:$port")
                 return@withContext true
             } catch (e: Exception) {
@@ -311,13 +326,14 @@ class CensorshipDetector private constructor(private val context: Context) {
     }
 
     /**
-     * Called when network connectivity changes. If we previously detected censorship
-     * but had no internet, clear the cache so we re-probe with actual connectivity.
+     * Called when network connectivity changes. Only clears transient non-country-pinned
+     * censorship cache entries so country heuristics aren't wiped on every network flap.
      */
     fun onNetworkAvailable() {
         val cached = _detectionResult.value
-        if (cached != null && cached.vanillaBlocked) {
-            Log.i(TAG, "🔄 Network available — clearing stale censorship cache for re-detection")
+        val isCountryPinned = cached?.countryCode != null && COUNTRIES_BLOCKING_TOR.containsKey(cached.countryCode)
+        if (cached != null && cached.vanillaBlocked && !isCountryPinned) {
+            Log.i(TAG, "🔄 Network available — clearing stale transient censorship cache for re-detection")
             clearCache()
         }
     }

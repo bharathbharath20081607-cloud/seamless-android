@@ -194,6 +194,34 @@ object AegisTorCrypto {
             words[wIdx] = words[wIdx] or mask
             return true
         }
+
+        @Synchronized
+        fun exportState(): String? {
+            if (!initialized || maxSeq < 0L) return null
+            return buildString {
+                append(maxSeq)
+                for (w in words) {
+                    append(':')
+                    append(w)
+                }
+            }
+        }
+
+        @Synchronized
+        fun restoreState(encoded: String?) {
+            if (encoded.isNullOrBlank()) return
+            val parts = encoded.split(':')
+            if (parts.size != 9) return
+            val restoredMax = parts[0].toLongOrNull() ?: return
+            if (restoredMax < 0L) return
+            val restoredWords = LongArray(8)
+            for (i in 0 until 8) {
+                restoredWords[i] = parts[i + 1].toLongOrNull() ?: return
+            }
+            initialized = true
+            maxSeq = restoredMax
+            System.arraycopy(restoredWords, 0, words, 0, 8)
+        }
     }
 
     data class OpenedDirect(

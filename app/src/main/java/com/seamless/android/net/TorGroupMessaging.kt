@@ -706,6 +706,30 @@ class TorGroupMessaging private constructor(context: Context) {
         val existingRecipients = current.filter { canonical(it.memberOnionAddress) != myCanonical }
         newContacts.forEach { contact ->
             val addEventId = UUID.randomUUID().toString()
+            val addNow = System.currentTimeMillis()
+            val wireMember = contact.toWireMember()
+            val dagEv: ChronoDagGroupSync.SignedDagEvent
+            synchronized(prefsLock) {
+                dagEv = chronoDag.createAndRecordLocalEvent(
+                    groupId = groupId,
+                    privateKeyBytes = localSigningPrivateKey,
+                    eventId = addEventId,
+                    type = "member_added",
+                    authorCanonicalOnion = myCanonical,
+                    timestamp = addNow,
+                    payloadJson = gson.toJson(
+                        mapOf(
+                            "onionAddress" to wireMember.onionAddress,
+                            "nickname" to wireMember.nickname,
+                            "publicKey" to wireMember.publicKey,
+                            "mailboxOnion" to wireMember.mailboxOnion,
+                            "avatarId" to wireMember.avatarId,
+                            "epoch" to nextEpoch
+                        )
+                    )
+                )
+                persistDagStateLocked()
+            }
             val event = encode(
                 WireEvent(
                     version = VERSION_V2,
@@ -715,9 +739,11 @@ class TorGroupMessaging private constructor(context: Context) {
                     creatorNickname = group.creatorNickname,
                     eventId = addEventId,
                     epoch = nextEpoch,
+                    eventTimestamp = addNow,
                     admins = adminsList,
                     authorSigningPubKey = localSigningPublicKeyHex,
-                    member = contact.toWireMember()
+                    member = wireMember,
+                    dagEvent = dagEv
                 )
             )
             existingRecipients.forEach { queue(it.memberOnionAddress, event) }
@@ -741,7 +767,10 @@ class TorGroupMessaging private constructor(context: Context) {
         }
         groupDao.removeMember(groupId, removed.memberOnionAddress)
         val remainingMembers = members.filter { canonical(it.memberOnionAddress) != target }
+        val removeEventId = UUID.randomUUID().toString()
+        val removeNow = System.currentTimeMillis()
         val nextEpoch: Long
+        val dagEv: ChronoDagGroupSync.SignedDagEvent
         synchronized(prefsLock) {
             chronoDag.removeAdmin(groupId, target)
             nextEpoch = chronoDag.advanceEpoch(
@@ -753,6 +782,21 @@ class TorGroupMessaging private constructor(context: Context) {
                     pub?.let { canon to it }
                 }
             )
+            dagEv = chronoDag.createAndRecordLocalEvent(
+                groupId = groupId,
+                privateKeyBytes = localSigningPrivateKey,
+                eventId = removeEventId,
+                type = "member_removed",
+                authorCanonicalOnion = myCanonical,
+                timestamp = removeNow,
+                payloadJson = gson.toJson(
+                    mapOf(
+                        "targetOnion" to target,
+                        "targetNickname" to removed.memberNickname,
+                        "epoch" to nextEpoch
+                    )
+                )
+            )
             persistDagStateLocked()
         }
         val event = encode(
@@ -762,10 +806,12 @@ class TorGroupMessaging private constructor(context: Context) {
                 groupId = groupId,
                 creatorOnion = canonical(group.creatorOnionAddress),
                 creatorNickname = group.creatorNickname,
-                eventId = UUID.randomUUID().toString(),
+                eventId = removeEventId,
                 epoch = nextEpoch,
+                eventTimestamp = removeNow,
                 authorSigningPubKey = localSigningPublicKeyHex,
-                member = WireMember(removed.memberOnionAddress, removed.memberNickname)
+                member = WireMember(removed.memberOnionAddress, removed.memberNickname),
+                dagEvent = dagEv
             )
         )
         members.filter { canonical(it.memberOnionAddress) != myCanonical }
@@ -844,17 +890,43 @@ class TorGroupMessaging private constructor(context: Context) {
             null
         }
 
+        val leaveEventId = UUID.randomUUID().toString()
+        val leaveNow = System.currentTimeMillis()
+        val nextEpoch = chronoDag.getEpoch(groupId) + 1L
+        val leaveDagEv: ChronoDagGroupSync.SignedDagEvent
+        synchronized(prefsLock) {
+            leaveDagEv = chronoDag.createAndRecordLocalEvent(
+                groupId = groupId,
+                privateKeyBytes = localSigningPrivateKey,
+                eventId = leaveEventId,
+                type = "leave",
+                authorCanonicalOnion = myCanonical,
+                timestamp = leaveNow,
+                payloadJson = gson.toJson(
+                    mapOf(
+                        "memberOnion" to myCanonical,
+                        "memberNickname" to me.nickname,
+                        "promotedAdminOnion" to (successor ?: ""),
+                        "epoch" to nextEpoch
+                    )
+                )
+            )
+            persistDagStateLocked()
+        }
+
         val event = encode(
             WireEvent(
                 version = VERSION_V2,
                 type = "leave",
                 groupId = groupId,
                 creatorOnion = canonical(group.creatorOnionAddress),
-                eventId = UUID.randomUUID().toString(),
-                epoch = chronoDag.getEpoch(groupId) + 1L,
+                eventId = leaveEventId,
+                epoch = nextEpoch,
+                eventTimestamp = leaveNow,
                 promotedAdminOnion = successor,
                 authorSigningPubKey = localSigningPublicKeyHex,
-                member = WireMember(me.onionAddress, me.nickname)
+                member = WireMember(me.onionAddress, me.nickname),
+                dagEvent = leaveDagEv
             )
         )
         others.forEach { queue(it.memberOnionAddress, event) }
@@ -1106,15 +1178,42 @@ class TorGroupMessaging private constructor(context: Context) {
         )
     }
 
+    private fun clearMemberAvatarBytes(
+        memberOnion: String,
+        avatarStyle: String? = null,
+        nickname: String? = null
+    ) {
+        val hostKey = memberHostKey(memberOnion)
+        if (hostKey.isNotBlank()) {
+            val filePrefix = "mbr_${hostKey.take(16)}_"
+            groupAvatarDir.listFiles { f ->
+                f.isFile && f.name.startsWith(filePrefix)
+            }?.forEach { runCatching { it.delete() } }
+            synchronized(prefsLock) {
+                prefs.edit().remove("mavatar:$hostKey").apply()
+            }
+            _memberAvatarsFlow.update { it - hostKey }
+        }
+        contacts.updateContactProfilePhotoByOnion(
+            onionAddress = memberOnion,
+            avatarBytes = null,
+            avatarHash = "none",
+            avatarStyle = avatarStyle,
+            nickname = nickname
+        )
+    }
+
     suspend fun publishMyMemberAvatarToGroups(force: Boolean = false) = withContext(Dispatchers.IO) {
         val me = contacts.getMyContactInfo()
         if (me.requiresRendezvous()) return@withContext
         val (avatarHash, avatarBytes) = contacts.prepareMyCompactAvatarForSync()
-        if (avatarHash == "none" || avatarBytes == null || avatarBytes.size !in 1..2_400) return@withContext
+        val isClearing = avatarHash == "none" || avatarBytes == null || avatarBytes.isEmpty()
+        if (!isClearing && avatarBytes!!.size > 2_400) return@withContext
 
         val myCanonical = canonical(me.onionAddress)
         if (myCanonical.isBlank()) return@withContext
-        val b64 = android.util.Base64.encodeToString(avatarBytes, android.util.Base64.NO_WRAP)
+        val effectiveHash = if (isClearing) "none" else avatarHash
+        val b64 = if (isClearing) "" else android.util.Base64.encodeToString(avatarBytes, android.util.Base64.NO_WRAP)
         val groups = runCatching { groupDao.getAllGroups().first() }.getOrDefault(emptyList())
         for (group in groups) {
             if (chronoDag.isGroupTombstoned(group.groupId)) continue
@@ -1122,7 +1221,9 @@ class TorGroupMessaging private constructor(context: Context) {
             if (!isGroupMember(group.groupId, myCanonical)) continue
             val sentKey = "my_mavatar:${group.groupId}"
             val prevSent = synchronized(prefsLock) { prefs.getString(sentKey, null) }
-            if (!force && prevSent == avatarHash) continue
+            if (!force && prevSent == effectiveHash) continue
+            // Don't emit an initial "none" event if we never published an avatar to this group
+            if (!force && isClearing && (prevSent == null || prevSent == "none")) continue
 
             val eventId = UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
@@ -1137,7 +1238,7 @@ class TorGroupMessaging private constructor(context: Context) {
                     timestamp = now,
                     payloadJson = gson.toJson(
                         mapOf(
-                            "avatarHash" to avatarHash,
+                            "avatarHash" to effectiveHash,
                             "avatarBase64" to b64,
                             "avatarStyle" to me.avatarId,
                             "nickname" to me.nickname
@@ -1145,7 +1246,7 @@ class TorGroupMessaging private constructor(context: Context) {
                     )
                 )
                 persistDagStateLocked()
-                prefs.edit().putString(sentKey, avatarHash).apply()
+                prefs.edit().putString(sentKey, effectiveHash).apply()
             }
             val payload = encode(
                 WireEvent(
@@ -1155,7 +1256,7 @@ class TorGroupMessaging private constructor(context: Context) {
                     eventId = eventId,
                     epoch = dagEv.epoch,
                     eventTimestamp = now,
-                    avatarHash = avatarHash,
+                    avatarHash = effectiveHash,
                     avatarBase64 = b64,
                     authorSigningPubKey = localSigningPublicKeyHex,
                     dagEvent = dagEv,
@@ -2748,13 +2849,28 @@ class TorGroupMessaging private constructor(context: Context) {
         event.eventId?.let { if (!chronoDag.markControlEventSeen("rem:$it")) return InboundResult.HANDLED }
         val me = contacts.getMyContactInfo()
         if (target == canonical(me.onionAddress)) {
-            notifier.showGroupEvent(event.groupId, group.name, "You were removed from this group")
             synchronized(prefsLock) {
                 chronoDag.tombstoneGroup(event.groupId)
                 persistDagStateLocked()
             }
             deleteLocal(event.groupId)
+            // Post kick notification AFTER deleteLocal() so cancelGroup() doesn't immediately dismiss it
+            notifier.showGroupEvent("kicked:${event.groupId}", group.name, "You were removed from this group")
         } else {
+            event.dagEvent?.let { dagEv ->
+                if (dagEv.groupId != event.groupId || dagEv.type != "member_removed" ||
+                    canonical(dagEv.authorOnion) != canonical(sender.onionAddress)
+                ) {
+                    return InboundResult.REJECTED
+                }
+                val status = synchronized(prefsLock) {
+                    chronoDag.acceptRemoteEventDetailed(dagEv).also {
+                        if (it == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                    }
+                }
+                if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+                if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            }
             val removed = groupDao.getMembersForGroupNow(event.groupId)
                 .firstOrNull { canonical(it.memberOnionAddress) == target }
             if (removed != null) {
@@ -2823,13 +2939,18 @@ class TorGroupMessaging private constructor(context: Context) {
             return InboundResult.REJECTED
         }
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != canonical(sender.onionAddress)) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != canonical(sender.onionAddress)
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                if (!chronoDag.acceptRemoteEvent(dagEv)) return InboundResult.HANDLED
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                chronoDag.acceptRemoteEventDetailed(dagEv).also {
+                    if (it == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                }
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
         }
         event.eventId?.let { if (!chronoDag.markControlEventSeen("ren:$it")) return InboundResult.HANDLED }
         val cleanName = event.groupName.trim()
@@ -2847,14 +2968,21 @@ class TorGroupMessaging private constructor(context: Context) {
         if (!isGroupMember(event.groupId, promoted)) return InboundResult.REJECTED
 
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != canonical(sender.onionAddress)) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != canonical(sender.onionAddress)
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                if (!chronoDag.acceptRemoteEvent(dagEv)) return InboundResult.HANDLED
-                chronoDag.addAdmin(event.groupId, promoted)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) {
+                    chronoDag.addAdmin(event.groupId, promoted)
+                    persistDagStateLocked()
+                }
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
         } ?: run {
             event.eventId?.let { if (!chronoDag.markControlEventSeen("adm:$it")) return InboundResult.HANDLED }
             synchronized(prefsLock) {
@@ -2878,14 +3006,21 @@ class TorGroupMessaging private constructor(context: Context) {
             return InboundResult.REJECTED
         }
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != canonical(sender.onionAddress)) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != canonical(sender.onionAddress)
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                if (!chronoDag.acceptRemoteEvent(dagEv)) return InboundResult.HANDLED
-                chronoDag.setDisappearingTtlMs(event.groupId, ttlMs)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) {
+                    chronoDag.setDisappearingTtlMs(event.groupId, ttlMs)
+                    persistDagStateLocked()
+                }
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
         } ?: run {
             event.eventId?.let { if (!chronoDag.markControlEventSeen("ttl:$it")) return InboundResult.HANDLED }
             synchronized(prefsLock) {
@@ -2925,13 +3060,19 @@ class TorGroupMessaging private constructor(context: Context) {
         }
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != canonical(sender.onionAddress)) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != canonical(sender.onionAddress)
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            newlyAccepted = true
         }
         val parsed = parseMessageContent(existing.text)
         val updated = formatTextWithReply(cleanText, parsed.replyToId, parsed.replyToSender, parsed.replyToPreview)
@@ -2961,13 +3102,19 @@ class TorGroupMessaging private constructor(context: Context) {
         val senderCanon = canonical(sender.onionAddress)
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != senderCanon
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            newlyAccepted = true
         }
         val hash16 = event.avatarHash?.takeIf { it.isNotBlank() } ?: "av"
         saveGroupAvatarBytes(event.groupId, hash16, bytes)
@@ -2983,32 +3130,53 @@ class TorGroupMessaging private constructor(context: Context) {
         if (groupDao.getGroup(event.groupId) == null || !isGroupMember(event.groupId, sender.onionAddress)) {
             return InboundResult.REJECTED
         }
-        val b64 = event.avatarBase64?.takeIf { it.isNotBlank() } ?: return InboundResult.REJECTED
-        val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
-            ?.takeIf { it.size in 1..2_400 } ?: return InboundResult.REJECTED
-        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth !in 1..1024 || bounds.outHeight !in 1..1024) return InboundResult.REJECTED
+        val rawHash = event.avatarHash?.trim()?.lowercase().orEmpty()
+        val isClearing = rawHash == "none"
+        val bytes: ByteArray? = if (isClearing) {
+            null
+        } else {
+            val b64 = event.avatarBase64?.takeIf { it.isNotBlank() } ?: return InboundResult.REJECTED
+            val decoded = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+                ?.takeIf { it.size in 1..2_400 } ?: return InboundResult.REJECTED
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(decoded, 0, decoded.size, bounds)
+            if (bounds.outWidth !in 1..1024 || bounds.outHeight !in 1..1024) return InboundResult.REJECTED
+            decoded
+        }
 
         val senderCanon = canonical(sender.onionAddress)
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || memberHostKey(dagEv.authorOnion) != memberHostKey(senderCanon)) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                memberHostKey(dagEv.authorOnion) != memberHostKey(senderCanon)
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            newlyAccepted = true
         }
-        val hash16 = event.avatarHash?.takeIf { it.isNotBlank() } ?: "av"
-        saveMemberAvatarBytes(
-            memberOnion = sender.onionAddress,
-            hash16 = hash16,
-            bytes = bytes,
-            avatarStyle = sender.avatarId,
-            nickname = sender.nickname
-        )
+        if (isClearing) {
+            clearMemberAvatarBytes(
+                memberOnion = sender.onionAddress,
+                avatarStyle = sender.avatarId,
+                nickname = sender.nickname
+            )
+        } else {
+            val hash16 = rawHash.takeIf { it.isNotBlank() } ?: "av"
+            saveMemberAvatarBytes(
+                memberOnion = sender.onionAddress,
+                hash16 = hash16,
+                bytes = bytes!!,
+                avatarStyle = sender.avatarId,
+                nickname = sender.nickname
+            )
+        }
         if (newlyAccepted) {
             maybeGossipSignedGroupEvent(senderCanon, event.groupId, event.dagEvent, event.relayHops)
         }
@@ -3032,14 +3200,22 @@ class TorGroupMessaging private constructor(context: Context) {
         }
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != senderCanon
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
-                chronoDag.scrubEventPayload(event.groupId, targetId)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) {
+                    chronoDag.scrubEventPayload(event.groupId, targetId)
+                    persistDagStateLocked()
+                }
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            newlyAccepted = true
         } ?: synchronized(prefsLock) {
             chronoDag.scrubEventPayload(event.groupId, targetId)
             persistDagStateLocked()
@@ -3068,13 +3244,19 @@ class TorGroupMessaging private constructor(context: Context) {
         val senderCanon = canonical(sender.onionAddress)
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != senderCanon
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                newlyAccepted = chronoDag.acceptRemoteEvent(dagEv)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            newlyAccepted = true
         }
         recordShredReceipt(targetId, senderCanon)
         if (newlyAccepted) {
@@ -3109,13 +3291,18 @@ class TorGroupMessaging private constructor(context: Context) {
 
         val senderCanon = canonical(sender.onionAddress)
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != senderCanon
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                chronoDag.acceptRemoteEvent(dagEv)
-                persistDagStateLocked()
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
         } ?: event.authorSigningPubKey?.let { keyHex ->
             synchronized(prefsLock) {
                 if (!chronoDag.pinAuthorSigningKey(event.groupId, senderCanon, keyHex)) {
@@ -3189,14 +3376,19 @@ class TorGroupMessaging private constructor(context: Context) {
         val senderCanon = canonical(sender.onionAddress)
         var newlyAccepted = false
         event.dagEvent?.let { dagEv ->
-            if (dagEv.groupId != event.groupId || canonical(dagEv.authorOnion) != senderCanon) {
+            if (dagEv.groupId != event.groupId || dagEv.type != event.type ||
+                canonical(dagEv.authorOnion) != senderCanon
+            ) {
                 return InboundResult.REJECTED
             }
-            synchronized(prefsLock) {
-                if (!chronoDag.acceptRemoteEvent(dagEv)) return InboundResult.HANDLED
-                persistDagStateLocked()
-                newlyAccepted = true
+            val status = synchronized(prefsLock) {
+                val st = chronoDag.acceptRemoteEventDetailed(dagEv)
+                if (st == ChronoDagGroupSync.DagAcceptStatus.ACCEPTED_NEW) persistDagStateLocked()
+                st
             }
+            if (status == ChronoDagGroupSync.DagAcceptStatus.REJECTED) return InboundResult.REJECTED
+            if (status == ChronoDagGroupSync.DagAcceptStatus.DUPLICATE) return InboundResult.HANDLED
+            newlyAccepted = true
         }
 
         val action = event.reactionAction
@@ -3226,9 +3418,9 @@ class TorGroupMessaging private constructor(context: Context) {
     }
 
     /**
-     * Echo-Swarm O(log N) 1-hop epidemic gossip: forwards verified Ed25519-signed
-     * Chrono-DAG group events to up to [ECHO_SWARM_FANOUT] connected online peers so
-     * group chats converge even under asymmetric Tor circuit outages or slow relays.
+     * Echo-Swarm O(log N) 1-hop epidemic gossip: after a short random jitter (2–4s),
+     * sends a lightweight Chrono-DAG `sync_offer` instead of pushing redundant full
+     * `sync_batch` payloads to every online member (eliminating 2*(N-1) gossip storms).
      */
     private fun maybeGossipSignedGroupEvent(
         senderCanonical: String,
@@ -3239,6 +3431,7 @@ class TorGroupMessaging private constructor(context: Context) {
         if (relayHops <= 0 || dagEv == null) return
         ioScope.launch {
             runCatching {
+                kotlinx.coroutines.delay(2_000L + (Math.random() * 2_000.0).toLong())
                 val myCanonical = canonical(contacts.getMyContactInfo().onionAddress)
                 val authorCanonical = canonical(dagEv.authorOnion)
                 val circuitMgr = TorCircuitManager.getInstance(appContext)
@@ -3253,12 +3446,13 @@ class TorGroupMessaging private constructor(context: Context) {
                     .toList()
                 if (relayTargets.isEmpty()) return@runCatching
 
+                val offer = synchronized(prefsLock) { chronoDag.buildSyncOffer(groupId) } ?: return@runCatching
                 val gossipPayload = encode(
                     WireEvent(
                         version = VERSION_V2,
-                        type = "sync_batch",
+                        type = "sync_offer",
                         groupId = groupId,
-                        syncBatch = ChronoDagGroupSync.SyncBatch(groupId, listOf(dagEv)),
+                        syncOffer = offer,
                         authorSigningPubKey = localSigningPublicKeyHex,
                         relayHops = relayHops - 1
                     )
@@ -3380,6 +3574,22 @@ class TorGroupMessaging private constructor(context: Context) {
                 ?: authorCanon.take(12)
             applySyncedDagEvent(group, authorCanon, authorName, signed)
         }
+        // If batch hit MAX_REQUEST_IDS, immediately send a follow-up sync_offer so offline peers converge completely
+        if (batch.events.size >= ChronoDagGroupSync.MAX_REQUEST_IDS) {
+            val followUpOffer = synchronized(prefsLock) { chronoDag.buildSyncOffer(event.groupId) }
+            if (followUpOffer != null) {
+                val payload = encode(
+                    WireEvent(
+                        version = VERSION_V2,
+                        type = "sync_offer",
+                        groupId = event.groupId,
+                        syncOffer = followUpOffer,
+                        authorSigningPubKey = localSigningPublicKeyHex
+                    )
+                )
+                queue(sender.onionAddress, payload)
+            }
+        }
         return InboundResult.HANDLED
     }
 
@@ -3478,13 +3688,95 @@ class TorGroupMessaging private constructor(context: Context) {
                 }
             }
             "member_avatar" -> {
-                val hash16 = json.optString("avatarHash", "av").takeIf { it.isNotBlank() } ?: "av"
+                val rawHash = json.optString("avatarHash", "av").trim().lowercase()
                 val b64 = json.optString("avatarBase64")
                 val style = json.optString("avatarStyle").takeIf { it.isNotBlank() }
                 val nick = json.optString("nickname").takeIf { it.isNotBlank() }
-                val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
-                if (bytes != null && bytes.size in 1..2_400) {
-                    saveMemberAvatarBytes(authorCanon, hash16, bytes, style, nick)
+                if (rawHash == "none") {
+                    clearMemberAvatarBytes(authorCanon, style, nick)
+                } else {
+                    val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.NO_WRAP) }.getOrNull()
+                    if (bytes != null && bytes.size in 1..2_400) {
+                        saveMemberAvatarBytes(authorCanon, rawHash.ifBlank { "av" }, bytes, style, nick)
+                    }
+                }
+            }
+            "admin_promote" -> {
+                if (!isAdmin(group.groupId, authorCanon)) return
+                val promoted = canonical(json.optString("promotedAdminOnion"))
+                if (promoted.isNotBlank() && isGroupMember(group.groupId, promoted)) {
+                    synchronized(prefsLock) {
+                        chronoDag.addAdmin(group.groupId, promoted)
+                        persistDagStateLocked()
+                    }
+                }
+            }
+            "member_added" -> {
+                if (!isAdmin(group.groupId, authorCanon)) return
+                val memberOnion = canonical(json.optString("onionAddress"))
+                val memberNick = json.optString("nickname").trim().take(40)
+                if (memberOnion.isBlank() || !OnionContactManager.OnionContact.isValidOnionEndpoint(memberOnion)) return
+                groupDao.insertMember(
+                    GroupMemberEntity(
+                        groupId = group.groupId,
+                        memberOnionAddress = memberOnion,
+                        memberNickname = memberNick.ifBlank { memberOnion.take(12) }
+                    )
+                )
+            }
+            "member_removed" -> {
+                if (!isAdmin(group.groupId, authorCanon)) return
+                val target = canonical(json.optString("targetOnion"))
+                if (target.isBlank()) return
+                val meCanon = canonical(contacts.getMyContactInfo().onionAddress)
+                if (target == meCanon) {
+                    synchronized(prefsLock) {
+                        chronoDag.tombstoneGroup(group.groupId)
+                        persistDagStateLocked()
+                    }
+                    deleteLocal(group.groupId)
+                    notifier.showGroupEvent("kicked:${group.groupId}", group.name, "You were removed from this group")
+                } else {
+                    val existing = groupDao.getMembersForGroupNow(group.groupId)
+                        .firstOrNull { canonical(it.memberOnionAddress) == target }
+                    if (existing != null) {
+                        groupDao.removeMember(group.groupId, existing.memberOnionAddress)
+                        val remaining = groupDao.getMembersForGroupNow(group.groupId).mapNotNull { m ->
+                            val c = canonical(m.memberOnionAddress)
+                            contacts.getContactByOnion(c)?.publicKey?.let { c to it }
+                        }
+                        synchronized(prefsLock) {
+                            chronoDag.removeAdmin(group.groupId, target)
+                            chronoDag.advanceEpoch(group.groupId, remaining, json.optLong("epoch", signed.epoch))
+                            persistDagStateLocked()
+                        }
+                        com.seamless.android.call.GroupCallManager.getInstance(appContext).onGroupMembershipChanged(group.groupId)
+                    }
+                }
+            }
+            "leave" -> {
+                val leaving = groupDao.getMembersForGroupNow(group.groupId)
+                    .firstOrNull { canonical(it.memberOnionAddress) == authorCanon }
+                if (leaving != null) {
+                    val wasAdmin = isAdmin(group.groupId, authorCanon)
+                    groupDao.removeMember(group.groupId, leaving.memberOnionAddress)
+                    val remaining = groupDao.getMembersForGroupNow(group.groupId)
+                    val successor = canonical(json.optString("promotedAdminOnion"))
+                        .takeIf { cand -> cand.isNotBlank() && wasAdmin && remaining.any { canonical(it.memberOnionAddress) == cand } }
+                    synchronized(prefsLock) {
+                        chronoDag.removeAdmin(group.groupId, authorCanon)
+                        if (successor != null) chronoDag.addAdmin(group.groupId, successor)
+                        chronoDag.advanceEpoch(
+                            group.groupId,
+                            remaining.mapNotNull { m ->
+                                val c = canonical(m.memberOnionAddress)
+                                contacts.getContactByOnion(c)?.publicKey?.let { c to it }
+                            },
+                            json.optLong("epoch", signed.epoch)
+                        )
+                        persistDagStateLocked()
+                    }
+                    com.seamless.android.call.GroupCallManager.getInstance(appContext).onGroupMembershipChanged(group.groupId)
                 }
             }
             "shred_receipt" -> {

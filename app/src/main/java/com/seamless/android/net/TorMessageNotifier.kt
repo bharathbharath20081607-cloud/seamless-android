@@ -132,7 +132,6 @@ class TorMessageNotifier(context: Context) {
 
     fun showIncoming(contact: OnionContactManager.OnionContact, preview: String, isPhoto: Boolean = false) {
         if (com.seamless.android.util.AppForegroundTracker.isAppInForeground(appContext)) {
-            cancelContact(contact.id)
             return
         }
         ensureChannelsCreated()
@@ -201,7 +200,6 @@ class TorMessageNotifier(context: Context) {
     /** Group notification: one per group, updated in place with MessagingStyle + Reply/Mark Read actions. */
     fun showGroupEvent(groupId: String, title: String, body: String, senderName: String? = null) {
         if (com.seamless.android.util.AppForegroundTracker.isAppInForeground(appContext)) {
-            cancelGroup(groupId)
             return
         }
         ensureChannelsCreated()

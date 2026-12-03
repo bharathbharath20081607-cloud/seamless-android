@@ -63,13 +63,36 @@ interface GroupDao {
     @Query("SELECT * FROM group_messages WHERE id = :id LIMIT 1")
     suspend fun getGroupMessage(id: String): GroupMessageEntity?
 
-    @Query("UPDATE group_messages SET deliveryState = :state WHERE id = :id")
+    @Query("""
+        UPDATE group_messages SET deliveryState = :state
+        WHERE id = :id
+          AND (
+            (:state = 'FAILED' AND deliveryState NOT IN ('DELIVERED', 'READ'))
+            OR (
+              :state != 'FAILED' AND
+              (CASE :state
+                WHEN 'READ' THEN 5
+                WHEN 'DELIVERED' THEN 4
+                WHEN 'SENT' THEN 3
+                WHEN 'SENDING' THEN 2
+                WHEN 'PENDING' THEN 1
+                ELSE 0 END) >=
+              (CASE deliveryState
+                WHEN 'READ' THEN 5
+                WHEN 'DELIVERED' THEN 4
+                WHEN 'SENT' THEN 3
+                WHEN 'SENDING' THEN 2
+                WHEN 'PENDING' THEN 1
+                ELSE 0 END)
+            )
+          )
+    """)
     suspend fun updateGroupMessageState(id: String, state: String)
 
     @Query("DELETE FROM group_messages WHERE groupId = :groupId")
     suspend fun deleteMessagesForGroup(groupId: String)
 
-    @Query("SELECT COUNT(*) FROM group_messages WHERE groupId = :groupId AND isFromMe = 0 AND senderOnionAddress != 'system' AND timestamp > :since")
+    @Query("SELECT COUNT(*) FROM group_messages WHERE groupId = :groupId AND isFromMe = 0 AND senderOnionAddress != 'system' AND text != 'This message was deleted' AND timestamp > :since")
     fun getUnreadCount(groupId: String, since: Long): Flow<Int>
 
     @Query("SELECT * FROM group_messages WHERE groupId = :groupId ORDER BY timestamp DESC LIMIT 1")

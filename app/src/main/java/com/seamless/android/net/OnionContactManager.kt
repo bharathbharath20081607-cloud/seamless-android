@@ -693,8 +693,9 @@ class OnionContactManager private constructor(private val context: Context) {
         nickname: String? = null
     ): Boolean {
         val existing = contacts[contactId] ?: return false
-        val cleanHash = avatarHash.trim().lowercase()
-        val newPath: String? = if (cleanHash == "none" || avatarBytes == null || avatarBytes.isEmpty()) {
+        val rawHash = avatarHash.trim().lowercase()
+        val cleanHash = if (rawHash == "none") "none" else rawHash.replace(Regex("[^a-f0-9]"), "")
+        val newPath: String? = if (cleanHash == "none" || cleanHash.isEmpty() || avatarBytes == null || avatarBytes.isEmpty()) {
             existing.avatarPath?.let { runCatching { File(it).delete() } }
             deletePeerAvatarFiles(contactId)
             null

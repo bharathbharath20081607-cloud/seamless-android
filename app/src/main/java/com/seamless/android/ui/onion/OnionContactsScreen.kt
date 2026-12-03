@@ -50,6 +50,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.ui.platform.LocalView
@@ -467,6 +468,62 @@ fun OnionContactsScreen(
                             )
                         }
                     )
+                }
+            }
+
+            torStatus.clockSkewSeconds?.let { skewSeconds ->
+                val skewMinutes = (kotlin.math.abs(skewSeconds) / 60L).coerceAtLeast(1L)
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = OnionUi.Danger.copy(alpha = 0.14f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        OnionUi.Danger.copy(alpha = 0.45f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = OnionUi.Danger,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Device clock is off by ~$skewMinutes min",
+                                color = OnionUi.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "Tor .onion connections fail when device time is skewed. Enable Automatic date & time.",
+                                color = OnionUi.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(android.provider.Settings.ACTION_DATE_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            }
+                        ) {
+                            Text("Fix", color = OnionUi.Danger, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
 

@@ -28,6 +28,14 @@ class SeamlessApplication : Application() {
         // PRODUCTION FIX: Install global uncaught exception handler to log crashes
         installGlobalExceptionHandler()
         
+        // Initialize privacy preferences BEFORE Tor starts so Strict Tor Mode is honored
+        // immediately on cold boot / background restart without waiting for MainActivity.
+        try {
+            com.seamless.android.ui.privacy.PrivacyPreferenceManager.init(this)
+        } catch (e: Exception) {
+            android.util.Log.e("SeamlessApp", "PrivacyPreference init failed", e)
+        }
+
         // Initialize Tor first so any early network goes over Tor
         try { TorManager.init(this) } catch (e: Exception) { android.util.Log.e("SeamlessApp", "Tor init failed", e) }
 

@@ -61,7 +61,8 @@ class TorMessageRepository private constructor(context: Context) {
     }
     
     /**
-     * Save a received message
+     * Save a received message if not already persisted.
+     * Returns true when newly inserted, false if this message ID already existed.
      */
     suspend fun saveReceivedMessage(
         messageId: String,
@@ -70,7 +71,7 @@ class TorMessageRepository private constructor(context: Context) {
         timestamp: Long = System.currentTimeMillis(),
         attachmentPath: String? = null,
         attachmentMimeType: String? = null
-    ) {
+    ): Boolean {
         val entity = TorMessageEntity(
             id = messageId,
             contactId = contact.id,
@@ -83,8 +84,11 @@ class TorMessageRepository private constructor(context: Context) {
             attachmentPath = attachmentPath,
             attachmentMimeType = attachmentMimeType
         )
-        dao.insert(entity)
-        Log.d(TAG, "Saved received message: $messageId")
+        val inserted = dao.insertIfAbsent(entity) != -1L
+        if (inserted) {
+            Log.d(TAG, "Saved received message: $messageId")
+        }
+        return inserted
     }
     
     /**

@@ -442,64 +442,69 @@ class BrambleRendezvous private constructor(private val context: Context) {
                 
                 try {
                     finalPeerOnion = withContext(Dispatchers.IO) {
-                        socket.soTimeout = 10_000 // 10s timeout for handshake
+                        socket.soTimeout = 10_000 // 10s timeout for authenticated handshake
                         val out = java.io.DataOutputStream(socket.getOutputStream())
                         val input = java.io.DataInputStream(socket.getInputStream())
-                        
-                        // Get our real onion address
+                        val aad = "BRP_ONION_EXCHANGE_V2".toByteArray(Charsets.UTF_8)
+
+                        // Seal our real .onion address with STDP v2 so a malicious HSDir cannot
+                        // read our identity or spoof the peer's permanent .onion endpoint.
                         val hiddenServiceManager = TorHiddenServiceManager.getInstance(context)
                         val ourRealOnion = hiddenServiceManager.getOnionAddress()
-                        
-                        // Write our real onion address
-                        val writeBytes = ourRealOnion.toByteArray()
-                        out.writeInt(writeBytes.size)
-                        out.write(writeBytes)
+                        val sealedOut = com.seamless.android.crypto.AegisTorCrypto.sealDirectV2(
+                            plaintext = ourRealOnion.toByteArray(Charsets.UTF_8),
+                            frameAad = aad,
+                            senderStaticPriv = ourPrivateKey,
+                            senderStaticPub = ourPublicKey,
+                            recipientStaticPub = peerPublicKey,
+                            counter = 1L
+                        )
+                        out.writeInt(sealedOut.size)
+                        out.write(sealedOut)
                         out.flush()
-                        Log.i(TAG, "📤 BRP Handshake: Sent our real onion address: $ourRealOnion")
-                        
-                        // Read peer's real onion address
+                        Log.i(TAG, "📤 BRP Handshake: Sent STDP-v2 sealed real onion address")
+
+                        // Read & authenticate peer's sealed real onion address
                         val size = input.readInt()
-                        if (size <= 0 || size > 1024) {
-                            throw IllegalStateException("Invalid onion address size: $size")
+                        if (size <= 0 || size > 4096) {
+                            throw IllegalStateException("Invalid sealed onion address size: $size")
                         }
                         val readBytes = ByteArray(size)
                         input.readFully(readBytes)
-                        val peerRealOnion = String(readBytes)
-                        Log.i(TAG, "📥 BRP Handshake: Received peer's real onion address: $peerRealOnion")
-                        
+                        val opened = com.seamless.android.crypto.AegisTorCrypto.openDirectV2(
+                            payload = readBytes,
+                            frameAad = aad,
+                            recipientStaticPriv = ourPrivateKey,
+                            recipientStaticPub = ourPublicKey,
+                            senderStaticPub = peerPublicKey
+                        ) ?: throw SecurityException("BRP onion exchange failed STDP-v2 peer authentication")
+
+                        val peerRealOnion = String(opened.plaintext, Charsets.UTF_8)
+                        Log.i(TAG, "📥 BRP Handshake: Verified peer real onion (${peerRealOnion.take(12)}...onion)")
+
                         peerRealOnion
                     }
                     success = true
                 } catch (e: Exception) {
-                    Log.e(TAG, "Failed during BRP onion exchange: ${e.message}", e)
-                    try { socket.close() } catch (ex: Exception) {}
+                    Log.e(TAG, "Failed during BRP authenticated onion exchange: ${e.message}", e)
+                    try { socket.close() } catch (_: Exception) {}
                 }
+
+                // Close temporary BRP socket BEFORE DEL_ONION tears down the ephemeral hidden service;
+                // TorMessagingService will dial the verified permanent canonicalPeerOnion cleanly.
+                runCatching { socket.close() }
+                connectedSocket = null
 
                 if (success && finalPeerOnion.isNotEmpty()) {
                     val canonicalPeerOnion = OnionContactManager.OnionContact.canonicalizeOnionEndpoint(finalPeerOnion)
                         .ifBlank { finalPeerOnion }
                     if (!OnionContactManager.OnionContact.isValidOnionEndpoint(canonicalPeerOnion)) {
-                        runCatching { socket.close() }
                         mutex.withLock {
                             session.state = RendezvousState.FAILED
                             updateStateFlow()
                         }
                         callback?.onRendezvousFailed(session.peerId, "Invalid peer onion endpoint")
                         return
-                    }
-                    if (!socket.isClosed) {
-                        try {
-                            TorCircuitManager.getInstance(context).addIncomingConnection(
-                                peerIdentifier = canonicalPeerOnion,
-                                socket = socket,
-                                preferIncoming = true
-                            )
-                            // Transfer socket ownership to TorCircuitManager so finally block does not close it
-                            connectedSocket = null
-                            Log.i(TAG, "⚡ Handed live BRP socket directly to TorCircuitManager for $canonicalPeerOnion (0ms handoff)")
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Could not hand off live BRP socket, falling back to normal dial: ${e.message}")
-                        }
                     }
                     mutex.withLock {
                         session.state = RendezvousState.CONNECTED
@@ -574,12 +579,17 @@ class BrambleRendezvous private constructor(private val context: Context) {
             val pubKey = keyFactory.generatePublic(pubKeySpec)
             keyAgreement.init(privKey)
             keyAgreement.doPhase(pubKey, true)
-            keyAgreement.generateSecret()
+            val secret = keyAgreement.generateSecret()
+            com.seamless.android.crypto.AegisTorCrypto.requireNonZeroSharedSecret(secret)
+            secret
+        } catch (e: SecurityException) {
+            throw e
         } catch (e: Exception) {
-            // Fallback: manual X25519 scalar multiplication via HKDF-style derivation
-            // This is a simplified implementation; in production, use a proper X25519 library
+            // Fallback: manual X25519 scalar multiplication via BouncyCastle
             Log.d(TAG, "Using fallback X25519 implementation")
-            manualX25519(privateKey, publicKey)
+            val secret = manualX25519(privateKey, publicKey)
+            com.seamless.android.crypto.AegisTorCrypto.requireNonZeroSharedSecret(secret)
+            secret
         }
     }
 

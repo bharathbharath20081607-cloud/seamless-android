@@ -7,7 +7,13 @@ import androidx.work.*
 import com.seamless.android.net.MailboxClient
 import com.seamless.android.net.OnionMessageQueue
 import com.seamless.android.net.TorMessagingService
+import com.seamless.android.net.TorMode
+import com.seamless.android.net.TorPreferenceManager
+import com.seamless.android.ui.privacy.PrivacyPreferenceManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /**
@@ -26,12 +32,18 @@ class TorBackgroundWorker(
     companion object {
         private const val TAG = "TorBackgroundWorker"
         const val WORK_NAME = "TorBackgroundSync"
+        private const val EXPEDITED_WORK_NAME = "TorExpeditedFlush"
 
         /**
          * Schedules the periodic Tor background sync.
          * Runs approximately every 15 minutes (Android minimum limit) when network is connected.
          */
         fun schedule(context: Context) {
+            TorPreferenceManager.init(context.applicationContext)
+            if (TorPreferenceManager.get(context.applicationContext) != TorMode.ON) {
+                cancel(context)
+                return
+            }
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
@@ -55,20 +67,60 @@ class TorBackgroundWorker(
             )
             Log.i(TAG, "Scheduled PeriodicWorkRequest for Tor background sync")
         }
+
+        /**
+         * Enqueues an immediate expedited one-shot sync when background FGS start is deferred
+         * by Android 12–16 (e.g., direct reply from notification during Doze).
+         */
+        fun enqueueExpeditedNow(context: Context) {
+            TorPreferenceManager.init(context.applicationContext)
+            if (TorPreferenceManager.get(context.applicationContext) != TorMode.ON) return
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = OneTimeWorkRequestBuilder<TorBackgroundWorker>()
+                .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                EXPEDITED_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                req
+            )
+            Log.i(TAG, "Enqueued expedited OneTimeWorkRequest for immediate Tor sync")
+        }
+
+        fun cancel(context: Context) {
+            val wm = WorkManager.getInstance(context)
+            wm.cancelUniqueWork(WORK_NAME)
+            wm.cancelUniqueWork(EXPEDITED_WORK_NAME)
+            Log.i(TAG, "Cancelled TorBackgroundWorker unique work")
+        }
     }
 
     override suspend fun doWork(): Result {
+        // Initialize preferences before checking TorMode / Strict Tor Mode
+        TorPreferenceManager.init(appContext)
+        PrivacyPreferenceManager.init(appContext)
+        if (TorPreferenceManager.get(appContext) != TorMode.ON) {
+            Log.i(TAG, "TorMode is OFF — skipping background sync and cancelling periodic work")
+            cancel(appContext)
+            return Result.success()
+        }
+
         Log.i(TAG, "⏰ Waking up for resilient Tor background sync...")
-        
-        try {
+        val messagingService = TorMessagingService.getInstance(appContext)
+        var startedHere = false
+
+        return try {
             val queue = OnionMessageQueue.getInstance(appContext)
-            val messagingService = TorMessagingService.getInstance(appContext)
             val mailboxClient = MailboxClient.getInstance(appContext)
 
             val pending = queue.getAllPendingMessages()
             Log.d(TAG, "Found ${pending.values.sumOf { it.size }} pending messages to flush over Tor.")
 
             // Start the TorMessagingService (includes mailbox polling)
+            startedHere = true
             messagingService.start()
 
             // Wait up to 90s for Tor + messaging stack to reach RUNNING, then flush & poll immediately
@@ -103,20 +155,24 @@ class TorBackgroundWorker(
                 }
             }
 
-            // Only stop the service if the Foreground Service is NOT running.
-            // If TorForegroundService is active, the messaging service must stay alive!
-            val isForegroundServiceRunning = TorForegroundService.isRunning(appContext)
-            if (!isForegroundServiceRunning) {
-                messagingService.stop()
-                Log.i(TAG, "✅ Background sync complete — messaging service stopped (no foreground service).")
-            } else {
-                Log.i(TAG, "✅ Background sync complete — messaging service kept alive (foreground service active).")
-            }
-
-            return Result.success()
+            Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.e(TAG, "❌ Background sync failed: ${e.message}")
-            return Result.retry()
+            Result.retry()
+        } finally {
+            if (startedHere) {
+                withContext(NonCancellable) {
+                    val isForegroundServiceRunning = TorForegroundService.isRunning(appContext)
+                    if (!isForegroundServiceRunning) {
+                        runCatching { messagingService.stop() }
+                        Log.i(TAG, "✅ Background sync complete — messaging service stopped (no foreground service).")
+                    } else {
+                        Log.i(TAG, "✅ Background sync complete — messaging service kept alive (foreground service active).")
+                    }
+                }
+            }
         }
     }
 }

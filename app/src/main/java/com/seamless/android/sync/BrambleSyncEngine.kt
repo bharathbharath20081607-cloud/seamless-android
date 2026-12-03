@@ -143,7 +143,11 @@ class BrambleSyncEngine private constructor(private val context: Context) {
     // Listeners
     interface SyncListener {
         fun onMessageSynced(peerId: String, messageId: String)
-        fun onBatchReceived(peerId: String, frames: List<OnionFrame>)
+        /**
+         * Processes a received BSP batch and returns the subset of frame message IDs
+         * that were durably committed/accepted. Only returned IDs are marked received and ACKed.
+         */
+        suspend fun onBatchReceived(peerId: String, frames: List<OnionFrame>): Set<String>
         fun onSyncStateChanged(peerId: String, state: SyncState)
     }
 
@@ -548,39 +552,45 @@ class BrambleSyncEngine private constructor(private val context: Context) {
 
         // Decode and process each frame (supports both compact unpadded and 4096B padded frames)
         val receivedFrames = mutableListOf<OnionFrame>()
-        val ackedIds = mutableListOf<String>()
-
         for (frameData in batch.frames) {
             val innerFrame = decodeCompactOrFullFrame(frameData)
             if (innerFrame != null) {
                 receivedFrames.add(innerFrame)
-                ackedIds.add(innerFrame.messageId.toString())
-                markAsReceived(innerFrame.messageId.toString())
             }
         }
 
-        // Notify listener of received messages
-        if (receivedFrames.isNotEmpty()) {
-            listener?.onBatchReceived(peerId, receivedFrames)
-        }
-
-        // Send SYNC_ACK
-        val ackFrame = OnionMessageProtocol.createSyncAckFrame(ackedIds.take(MAX_OFFER_IDS))
-        // Send across all registered transports
-        for (transport in transports) {
-            if (transport.sendData(peerId, ackFrame.encode())) {
-                break
+        // Only mark received and ACK frames that the listener durably committed/accepted
+        val committedIds = if (receivedFrames.isNotEmpty()) {
+            val activeListener = listener
+            if (activeListener != null) {
+                runCatching { activeListener.onBatchReceived(peerId, receivedFrames) }
+                    .onFailure { Log.w(TAG, "BSP onBatchReceived failed for $peerId: ${it.message}") }
+                    .getOrDefault(emptySet())
+            } else {
+                receivedFrames.mapTo(HashSet()) { it.messageId.toString() }
             }
+        } else {
+            emptySet()
         }
 
-        Log.i(TAG, "📤 Sent ACK for ${ackedIds.size} messages to $peerId")
+        for (id in committedIds) {
+            markAsReceived(id)
+        }
+
+        if (committedIds.isNotEmpty()) {
+            // Send SYNC_ACK only for durably committed frames
+            val ackFrame = OnionMessageProtocol.createSyncAckFrame(committedIds.take(MAX_OFFER_IDS))
+            for (transport in transports) {
+                if (transport.sendData(peerId, ackFrame.encode())) {
+                    break
+                }
+            }
+            Log.i(TAG, "📤 Sent ACK for ${committedIds.size}/${receivedFrames.size} committed messages to $peerId")
+        } else if (receivedFrames.isNotEmpty()) {
+            Log.w(TAG, "⚠️ Skipping SYNC_ACK for $peerId: 0/${receivedFrames.size} frames committed")
+        }
 
         resetSyncState(peerId)
-
-        // Notify per-message sync completion
-        for (id in ackedIds) {
-            listener?.onMessageSynced(peerId, id)
-        }
     }
 
     // ===== BSP Phase 4: Handle incoming ACK =====
@@ -656,7 +666,7 @@ class BrambleSyncEngine private constructor(private val context: Context) {
      */
     private fun getUnsyncedForPeer(peerId: String): List<String> {
         val canonicalPeer = canonicalizePeer(peerId)
-        val peerState = peerStates[peerId]
+        val peerState = peerStates[canonicalPeer]
         return messageStore.keys.filter { msgId ->
             val target = messageTargets[msgId]
             val matchesTarget = (target == null || target == canonicalPeer)
@@ -669,14 +679,16 @@ class BrambleSyncEngine private constructor(private val context: Context) {
      * Get or create per-peer sync state.
      */
     private fun getOrCreatePeerState(peerId: String): PeerSyncState {
-        return peerStates.getOrPut(peerId) { PeerSyncState(peerId) }
+        val canonicalPeer = canonicalizePeer(peerId)
+        return peerStates.getOrPut(canonicalPeer) { PeerSyncState(canonicalPeer) }
     }
 
     /**
      * Reset sync state to IDLE for a peer.
      */
     private fun resetSyncState(peerId: String) {
-        val state = peerStates[peerId] ?: return
+        val canonicalPeer = canonicalizePeer(peerId)
+        val state = peerStates[canonicalPeer] ?: return
         state.syncState = SyncState.IDLE
         state.pendingOffer = null
         state.pendingRequest = null

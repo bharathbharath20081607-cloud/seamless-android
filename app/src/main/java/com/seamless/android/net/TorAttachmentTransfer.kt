@@ -220,6 +220,24 @@ class TorAttachmentTransfer(private val context: Context) {
     private val _incomingProgressFlow = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     val incomingProgressFlow: StateFlow<Map<String, TransferProgress>> = _incomingProgressFlow.asStateFlow()
     private val attachmentDirectory = File(context.filesDir, "tor_attachments").apply { mkdirs() }
+
+    init {
+        sweepOrphanedTempFilesOnStartup()
+    }
+
+    private fun sweepOrphanedTempFilesOnStartup(maxAgeMs: Long = 24 * 60 * 60 * 1000L) {
+        val now = System.currentTimeMillis()
+        runCatching {
+            attachmentDirectory.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val name = file.name
+                val isTemp = name.endsWith(".part") || (name.startsWith("preview_") && name.endsWith(".webp"))
+                if (isTemp && now - file.lastModified() > maxAgeMs) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
     @Suppress("DEPRECATION")
     private val transferPrefs by lazy {
         val masterKey = MasterKey.Builder(context)
@@ -486,16 +504,31 @@ class TorAttachmentTransfer(private val context: Context) {
     fun beginIncoming(sender: String, messageId: UUID, timestamp: Long, meta: Meta): Boolean = runCatching {
         val normSender = canonicalSender(sender)
         val key = transferKey(normSender, meta.transferId)
-        val transfer = incoming.putIfAbsent(key, IncomingTransfer(normSender, meta, messageId, timestamp))
-            ?: incoming[key]
-            ?: return false
-        incomingMetaByTransferId[meta.transferId] = meta
+        val restored = incoming[key] ?: restoreIncoming(normSender, meta.transferId)
+        val transfer = if (restored != null) {
+            restored.lastActivityAtMs = System.currentTimeMillis()
+            restored
+        } else {
+            val fresh = IncomingTransfer(normSender, meta, messageId, timestamp)
+            incoming.putIfAbsent(key, fresh) ?: fresh
+        }
+        incomingMetaByTransferId[meta.transferId] = transfer.meta
         if (meta.senderPublicKey.isNotBlank()) {
             transferSenders[meta.transferId] = meta.senderPublicKey.lowercase()
         }
         val file = tempFile(normSender, meta.transferId)
-        if (!file.exists() || file.length() != meta.totalBytes.toLong()) {
-            RandomAccessFile(file, "rw").use { it.setLength(meta.totalBytes.toLong()) }
+        if (!file.exists() || file.length() != transfer.meta.totalBytes.toLong()) {
+            synchronized(transfer) {
+                runCatching { transfer.raf?.close() }
+                transfer.raf = null
+                if (transfer.receivedCount > 0) {
+                    Log.w(TAG, "Resetting stale bitmap for missing/resized .part of ${meta.transferId}")
+                    transfer.received.clear()
+                    transfer.receivedCount = 0
+                    transfer.dirtyChunksSincePersist = 0
+                }
+            }
+            RandomAccessFile(file, "rw").use { it.setLength(transfer.meta.totalBytes.toLong()) }
         }
         emitIncomingProgress(transfer)
         persistIncoming(transfer, synchronous = true) && persistTransferSender(meta.transferId, meta.senderPublicKey)
@@ -724,20 +757,94 @@ class TorAttachmentTransfer(private val context: Context) {
         index == meta.chunkCount - 1
     }.getOrDefault(false)
 
-    /** Closes abandoned file descriptors and removes orphaned `.part` files. */
-    fun cleanupStaleTransfers(maxAgeMs: Long = 30 * 60 * 1000L) {
+    /**
+     * Returns the transferId if [data] is the final chunk of an incoming transfer that is
+     * STILL INCOMPLETE (missing earlier chunks). Used by duplicate-frame handling so a
+     * retransmitted final chunk is never prematurely ACKed before all chunks reassemble.
+     */
+    fun incompleteTransferIdForFinalChunk(sender: String, data: ByteArray): UUID? = runCatching {
+        if (data.size <= CHUNK_HEADER_BYTES) return null
+        val normSender = canonicalSender(sender)
+        val buffer = ByteBuffer.wrap(data)
+        val transferId = UUID(buffer.getLong(), buffer.getLong())
+        val index = buffer.getInt()
+        val key = transferKey(normSender, transferId)
+        if (wasRecentlyCompleted(normSender, transferId) || completedIncoming.containsKey(key)) {
+            return null
+        }
+        val transfer = incoming[key] ?: restoreIncoming(normSender, transferId) ?: return null
+        synchronized(transfer) {
+            if (index == transfer.meta.chunkCount - 1 && transfer.receivedCount < transfer.meta.chunkCount) {
+                transferId
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+
+    /**
+     * Separates idle file-descriptor reclamation (default 5 min: flushes bitmap, closes RAF,
+     * preserves `.part` + metadata for multi-hour Tor resume) from full stale-transfer eviction
+     * (default 24h: deletes `.part`, preview/streaming artifacts, and persisted transferPrefs together).
+     */
+    fun cleanupStaleTransfers(
+        maxAgeMs: Long = 24 * 60 * 60 * 1000L,
+        idleHandleCloseMs: Long = 5 * 60 * 1000L
+    ) {
         val now = System.currentTimeMillis()
-        val staleEntries = incoming.entries.filter { now - it.value.lastActivityAtMs > maxAgeMs }
-        for ((key, transfer) in staleEntries) {
-            if (incoming.remove(key, transfer)) {
-                synchronized(transfer) {
-                    runCatching { transfer.raf?.close() }
-                    transfer.raf = null
+        for ((key, transfer) in incoming.entries.toList()) {
+            val idleMs = now - transfer.lastActivityAtMs
+            if (idleMs > maxAgeMs) {
+                if (incoming.remove(key, transfer)) {
+                    synchronized(transfer) {
+                        runCatching { transfer.raf?.close() }
+                        transfer.raf = null
+                    }
+                    val tid = transfer.meta.transferId
+                    incomingMetaByTransferId.remove(tid)
+                    transferSenders.remove(tid)
+                    _incomingProgressFlow.update { it - (transfer.meta.groupMessageId ?: transfer.messageId.toString()) }
+                    runCatching { tempFile(transfer.sender, tid).delete() }
+                    runCatching {
+                        File(attachmentDirectory, "preview_${tid}.webp").delete()
+                        File(attachmentDirectory, "streaming_${tid}.part").delete()
+                    }
+                    runCatching {
+                        transferPrefs.edit()
+                            .remove(transferPrefsKey(transfer.sender, tid))
+                            .remove(transferSenderPrefsKey(tid))
+                            .apply()
+                    }
                 }
-                incomingMetaByTransferId.remove(transfer.meta.transferId)
-                transferSenders.remove(transfer.meta.transferId)
-                _incomingProgressFlow.update { it - (transfer.meta.groupMessageId ?: transfer.messageId.toString()) }
-                runCatching { tempFile(transfer.sender, transfer.meta.transferId).delete() }
+            } else if (idleMs > idleHandleCloseMs) {
+                synchronized(transfer) {
+                    if (transfer.dirtyChunksSincePersist > 0) {
+                        persistIncoming(transfer, synchronous = false)
+                        transfer.dirtyChunksSincePersist = 0
+                    }
+                    if (transfer.raf != null) {
+                        runCatching { transfer.raf?.close() }
+                        transfer.raf = null
+                    }
+                }
+            }
+        }
+        // Sweep orphaned .part / preview / streaming files older than maxAgeMs
+        val activeTempNames = incoming.values.mapTo(HashSet()) { tempFile(it.sender, it.meta.transferId).name }
+        val activeIds = incoming.values.mapTo(HashSet()) { it.meta.transferId.toString() }
+        runCatching {
+            attachmentDirectory.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val ageMs = now - file.lastModified()
+                if (ageMs <= maxAgeMs) return@forEach
+                val name = file.name
+                val isOrphanPart = name.endsWith(".part") && name !in activeTempNames &&
+                    !(name.startsWith("streaming_") && activeIds.any { name == "streaming_${it}.part" })
+                val isOrphanPreview = name.startsWith("preview_") && name.endsWith(".webp") &&
+                    activeIds.none { name == "preview_${it}.webp" }
+                if (isOrphanPart || isOrphanPreview) {
+                    runCatching { file.delete() }
+                }
             }
         }
         if (completedIncoming.size > 256) {
@@ -1176,6 +1283,15 @@ class TorAttachmentTransfer(private val context: Context) {
         ) return null
         val received = BitSet.valueOf(Base64.decode(parts[5], Base64.NO_WRAP))
         if (received.length() > chunkCount) return null
+        val file = tempFile(sender, transferId)
+        val partCorruptOrMissing = !file.exists() || file.length() != totalBytes.toLong()
+        if (partCorruptOrMissing) {
+            if (!received.isEmpty) {
+                Log.w(TAG, "Part file missing/mismatched for $transferId; clearing persisted bitmap to force clean chunk re-fetch")
+                received.clear()
+            }
+            RandomAccessFile(file, "rw").use { it.setLength(totalBytes.toLong()) }
+        }
         val transfer = IncomingTransfer(
             sender = sender,
             meta = Meta(
@@ -1198,14 +1314,13 @@ class TorAttachmentTransfer(private val context: Context) {
             received = received,
             receivedCount = received.cardinality()
         )
+        if (partCorruptOrMissing) {
+            persistIncoming(transfer, synchronous = false)
+        }
         if (senderPublicKey.isNotBlank()) {
             transferSenders[transferId] = senderPublicKey
         }
         incomingMetaByTransferId[transferId] = transfer.meta
-        val file = tempFile(sender, transferId)
-        if (!file.exists() || file.length() != totalBytes.toLong()) {
-            RandomAccessFile(file, "rw").use { it.setLength(totalBytes.toLong()) }
-        }
         incoming.putIfAbsent(transferKey(sender, transferId), transfer) ?: transfer
     }.onFailure { Log.w(TAG, "Could not restore incoming attachment: ${it.message}") }.getOrNull()
 

@@ -22,6 +22,13 @@ interface TorMessageDao {
      */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(message: TorMessageEntity)
+
+    /**
+     * Insert a message only if its primary key does not already exist.
+     * Returns the new row ID, or -1L if ignored as a duplicate.
+     */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(message: TorMessageEntity): Long
     
     /**
      * Insert multiple messages
@@ -122,15 +129,62 @@ interface TorMessageDao {
     )
     
     /**
-     * Update delivery state
+     * Update delivery state monotonically:
+     * PENDING(1) < SENDING(2) < SENT(3) < DELIVERED(4) < READ(5); FAILED only before DELIVERED/READ.
      */
-    @Query("UPDATE tor_messages SET deliveryState = :deliveryState WHERE id = :messageId AND (deliveryState != 'READ' OR :deliveryState = 'READ')")
+    @Query("""
+        UPDATE tor_messages SET deliveryState = :deliveryState
+        WHERE id = :messageId
+          AND (
+            (:deliveryState = 'FAILED' AND deliveryState NOT IN ('DELIVERED', 'READ'))
+            OR (
+              :deliveryState != 'FAILED' AND
+              (CASE :deliveryState
+                WHEN 'READ' THEN 5
+                WHEN 'DELIVERED' THEN 4
+                WHEN 'SENT' THEN 3
+                WHEN 'SENDING' THEN 2
+                WHEN 'PENDING' THEN 1
+                ELSE 0 END) >=
+              (CASE deliveryState
+                WHEN 'READ' THEN 5
+                WHEN 'DELIVERED' THEN 4
+                WHEN 'SENT' THEN 3
+                WHEN 'SENDING' THEN 2
+                WHEN 'PENDING' THEN 1
+                ELSE 0 END)
+            )
+          )
+    """)
     suspend fun updateDeliveryState(messageId: String, deliveryState: String)
 
     @Query("UPDATE tor_messages SET deliveryRoute = :deliveryRoute WHERE id = :messageId")
     suspend fun updateDeliveryRoute(messageId: String, deliveryRoute: String)
 
-    @Query("UPDATE tor_messages SET deliveryState = :deliveryState, deliveryRoute = :deliveryRoute WHERE id = :messageId AND (deliveryState != 'READ' OR :deliveryState = 'READ')")
+    @Query("""
+        UPDATE tor_messages SET deliveryState = :deliveryState, deliveryRoute = :deliveryRoute
+        WHERE id = :messageId
+          AND (
+            (:deliveryState = 'FAILED' AND deliveryState NOT IN ('DELIVERED', 'READ'))
+            OR (
+              :deliveryState != 'FAILED' AND
+              (CASE :deliveryState
+                WHEN 'READ' THEN 5
+                WHEN 'DELIVERED' THEN 4
+                WHEN 'SENT' THEN 3
+                WHEN 'SENDING' THEN 2
+                WHEN 'PENDING' THEN 1
+                ELSE 0 END) >=
+              (CASE deliveryState
+                WHEN 'READ' THEN 5
+                WHEN 'DELIVERED' THEN 4
+                WHEN 'SENT' THEN 3
+                WHEN 'SENDING' THEN 2
+                WHEN 'PENDING' THEN 1
+                ELSE 0 END)
+            )
+          )
+    """)
     suspend fun updateDelivery(messageId: String, deliveryState: String, deliveryRoute: String)
 
     @Query("UPDATE tor_messages SET attachmentPath = :path, attachmentMimeType = :mimeType WHERE id = :messageId")
@@ -139,8 +193,8 @@ interface TorMessageDao {
     @Query("UPDATE tor_messages SET text = :text WHERE id = :messageId")
     suspend fun updateMessageText(messageId: String, text: String)
 
-    @Query("UPDATE tor_messages SET text = :text, attachmentPath = NULL, attachmentMimeType = NULL WHERE id = :messageId")
-    suspend fun clearAttachmentAndUpdateText(messageId: String, text: String)
+    @Query("UPDATE tor_messages SET text = :text, attachmentPath = NULL, attachmentMimeType = NULL, readAt = COALESCE(readAt, :now) WHERE id = :messageId")
+    suspend fun clearAttachmentAndUpdateText(messageId: String, text: String, now: Long = System.currentTimeMillis())
 
     @Query("UPDATE tor_messages SET contactNickname = :nickname WHERE contactId = :contactId")
     suspend fun updateContactNickname(contactId: String, nickname: String)

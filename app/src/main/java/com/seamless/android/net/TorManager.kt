@@ -72,7 +72,8 @@ object TorManager {
         val running: Boolean = false,
         val bootstrapPercent: Int = 0,
         val lastLogLine: String = "",
-        val state: TorState = TorState.OFF
+        val state: TorState = TorState.OFF,
+        val clockSkewSeconds: Long? = null
     )
 
     private val _status = MutableStateFlow(TorStatus())
@@ -152,6 +153,9 @@ object TorManager {
                 if (desiredMode != TorMode.ON && _status.value.mode != TorMode.ON) {
                     return@collect
                 }
+                if (daemonStatus.clockSkewSeconds != _status.value.clockSkewSeconds) {
+                    _status.value = _status.value.copy(clockSkewSeconds = daemonStatus.clockSkewSeconds)
+                }
                 when (daemonStatus.state) {
                     TorDaemonManager.DaemonState.STARTING,
                     TorDaemonManager.DaemonState.BOOTSTRAPPING -> {
@@ -195,7 +199,14 @@ object TorManager {
                         stopInactivityMonitoring()
                         stopRetryMonitoring()
                         if (artiProxyRef.get() != null) {
-                            Log.i(TAG, "TorDaemonManager connected on port ${TorDaemonManager.HIDDEN_SERVICE_SOCKS_PORT}; stopping redundant Arti instance")
+                            Log.i(TAG, "TorDaemonManager connected on port ${TorDaemonManager.HIDDEN_SERVICE_SOCKS_PORT}; migrating circuits before stopping redundant Arti")
+                            runCatching {
+                                val cm = TorCircuitManager.getInstance(application)
+                                cm.getConnectedPeers().forEach { peer ->
+                                    appScope.launch { runCatching { cm.warmReconnect(peer) } }
+                                }
+                            }
+                            delay(400L)
                             stopArtiInternal()
                         }
                         if (!wasReady) {
@@ -246,7 +257,7 @@ object TorManager {
             return primary
         }
 
-        return if (status.mode != TorMode.OFF && status.running && primary != null) primary else null
+        return null
     }
 
     suspend fun applyMode(application: Application, mode: TorMode) {
@@ -267,15 +278,22 @@ object TorManager {
                         daemonFallbackJob?.cancel()
                         daemonFallbackJob = null
                         lifecycleState = LifecycleState.STOPPING
-                        _status.value = _status.value.copy(mode = TorMode.OFF, running = false, bootstrapPercent = 0, state = TorState.STOPPING)
+                        _status.value = _status.value.copy(mode = TorMode.OFF, running = false, bootstrapPercent = 0, state = TorState.STOPPING, clockSkewSeconds = null)
 
-                        // Stop TorForegroundService (which stops TorMessagingService, hidden service, Doze/network handling)
+                        // Cancel background worker so WorkManager does not re-enable Tor while OFF
+                        runCatching { com.seamless.android.service.TorBackgroundWorker.cancel(application) }
+
+                        // Stop TorForegroundService and directly await TorMessagingService teardown
                         TorForegroundService.stop(application)
+                        runCatching { TorMessagingService.getInstance(application).stop() }
 
+                        val hadArti = artiProxyRef.get() != null
                         stopArti() // non-suspending immediate request
-                        waitForStateTransition(target = TorState.OFF, timeoutMs = STOP_TIMEOUT_MS)
+                        if (hadArti) {
+                            waitForStateTransition(target = TorState.OFF, timeoutMs = STOP_TIMEOUT_MS)
+                        }
                         socksAddr = null
-                        _status.value = _status.value.copy(mode = TorMode.OFF, running = false, bootstrapPercent = 0, state = TorState.OFF, lastLogLine = "")
+                        _status.value = _status.value.copy(mode = TorMode.OFF, running = false, bootstrapPercent = 0, state = TorState.OFF, lastLogLine = "", clockSkewSeconds = null)
                         currentSocksPort = DEFAULT_SOCKS_PORT
                         bindRetryAttempts = 0
                         lifecycleState = LifecycleState.STOPPED
@@ -408,15 +426,10 @@ object TorManager {
                     activeTransportStrategy = config.strategy
 
                     if (config.strategy != CensorshipDetector.TransportStrategy.VANILLA) {
-                        Log.i(TAG, "🌍 Censorship detected — using ${config.strategy.name} transport")
-                        Log.i(TAG, "🌉 Bridges: ${config.bridges.size} configured")
-
-                        val bridgeConfig = pt.generateBridgeConfig()
-                        if (bridgeConfig.isNotEmpty()) {
-                            Log.d(TAG, "Bridge config:\n$bridgeConfig")
-                        }
+                        Log.i(TAG, "🌍 Censorship active (${config.strategy.name}, ${config.bridges.size} bridges) — refusing unbridged Arti fallback")
+                        return
                     } else {
-                        Log.i(TAG, "✅ No censorship detected — using direct Tor")
+                        Log.i(TAG, "✅ No censorship detected — Arti fallback allowed")
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "⚠️ Censorship detection failed, defaulting to vanilla: ${e.message}")
@@ -424,35 +437,10 @@ object TorManager {
                 }
             }
 
-            val logListener = ArtiLogListener { logLine ->
-                val text = logLine ?: return@ArtiLogListener
-                val s = text.toString()
-                Log.i(TAG, "arti: $s")
-                lastLogTime.set(System.currentTimeMillis())
-
-                // Filter out noisy single-stack IPv6/unreachable relay warnings (os error 113 / 101)
-                // so they don't overwrite real bootstrap progress or trick inactivity monitoring.
-                val isTransientRouteWarning = s.contains("No route to host", ignoreCase = true) ||
-                    s.contains("os error 113", ignoreCase = true) ||
-                    s.contains("Network is unreachable", ignoreCase = true) ||
-                    s.contains("os error 101", ignoreCase = true)
-
-                if (!isTransientRouteWarning) {
-                    lastProgressTime.set(System.currentTimeMillis())
-                    if (_status.value.bootstrapPercent < 100) {
-                        _status.value = _status.value.copy(lastLogLine = s)
-                    }
-                } else if (_status.value.lastLogLine.isBlank()) {
-                    _status.value = _status.value.copy(lastLogLine = "Connecting to Tor relays (IPv4 fallback active)...")
-                }
-
-                handleArtiLogLine(s)
-            }
-
             val proxy = ArtiProxy.Builder(application)
                 .setSocksPort(currentSocksPort)
                 .setDnsPort(currentSocksPort + 1)
-                .setLogListener(logListener)
+                .setLogListener(sharedArtiLogListener)
                 .build()
 
             artiProxyRef.set(proxy)
@@ -615,7 +603,35 @@ object TorManager {
         }
     }
 
+    private val sharedArtiLogListener = ArtiLogListener { logLine ->
+        val text = logLine ?: return@ArtiLogListener
+        val s = text.toString()
+        Log.i(TAG, "arti: $s")
+        lastLogTime.set(System.currentTimeMillis())
+
+        val isTransientRouteWarning = s.contains("No route to host", ignoreCase = true) ||
+            s.contains("os error 113", ignoreCase = true) ||
+            s.contains("Network is unreachable", ignoreCase = true) ||
+            s.contains("os error 101", ignoreCase = true)
+
+        if (!isTransientRouteWarning) {
+            lastProgressTime.set(System.currentTimeMillis())
+            if (_status.value.bootstrapPercent < 100) {
+                _status.value = _status.value.copy(lastLogLine = s)
+            }
+        } else if (_status.value.lastLogLine.isBlank()) {
+            _status.value = _status.value.copy(lastLogLine = "Connecting to Tor relays (IPv4 fallback active)...")
+        }
+
+        handleArtiLogLine(s)
+    }
+
     private fun handleArtiLogLine(s: String) {
+        if (s.contains("clock is skewed", ignoreCase = true) || s.contains("clock skew", ignoreCase = true)) {
+            val match = Regex("(-?\\d+)\\s*(?:second|sec|s\\b)", RegexOption.IGNORE_CASE).find(s)
+            val skew = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 120L
+            _status.value = _status.value.copy(clockSkewSeconds = skew)
+        }
         when {
             s.contains("AMEx: state changed to Initialized", ignoreCase = true) -> {
                 if (_status.value.state != TorState.RUNNING) {
@@ -647,19 +663,6 @@ object TorManager {
                 )
                 retryAttempts = 0
                 bindRetryAttempts = 0
-                completeWaitersIf(TorState.RUNNING)
-                stopInactivityMonitoring()
-            }
-            s.contains("We have found that guard [scrubbed] is usable.", ignoreCase = true) -> {
-                if (socksAddr == null) {
-                    socksAddr = InetSocketAddress("127.0.0.1", currentSocksPort)
-                }
-                _status.value = _status.value.copy(
-                    state = TorState.RUNNING,
-                    bootstrapPercent = 100,
-                    running = true,
-                    lastLogLine = "Connected to Tor network (100%)"
-                )
                 completeWaitersIf(TorState.RUNNING)
                 stopInactivityMonitoring()
             }

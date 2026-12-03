@@ -29,13 +29,9 @@ class OnionMessageService : Service() {
         private const val CHANNEL_ID = "onion_message_channel"
         
         fun start(context: Context) {
-            val intent = Intent(context, OnionMessageService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            Log.i(TAG, "🧅 OnionMessageService start requested")
+            // Consolidate onto TorForegroundService to avoid dual-service conflicts on TorMessagingService
+            TorForegroundService.start(context)
+            Log.i(TAG, "🧅 OnionMessageService delegated start to TorForegroundService")
         }
         
         fun stop(context: Context) {
@@ -51,7 +47,15 @@ class OnionMessageService : Service() {
         Log.i(TAG, "🧅 OnionMessageService created")
         
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, createNotification("Initializing..."))
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIFICATION_ID,
+                createNotification("Initializing..."),
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, createNotification("Initializing..."))
+        }
         
         // Delegate to the singleton TorMessagingService
         val messagingService = TorMessagingService.getInstance(applicationContext)
@@ -91,12 +95,15 @@ class OnionMessageService : Service() {
     
     override fun onDestroy() {
         Log.i(TAG, "🛑 OnionMessageService destroyed")
-        
-        serviceScope.launch {
-            TorMessagingService.getInstance(applicationContext).stop()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                if (!TorForegroundService.isRunning(applicationContext)) {
+                    TorMessagingService.getInstance(applicationContext).stop()
+                }
+            } finally {
+                serviceScope.cancel()
+            }
         }
-        serviceScope.cancel()
-        
         super.onDestroy()
     }
     

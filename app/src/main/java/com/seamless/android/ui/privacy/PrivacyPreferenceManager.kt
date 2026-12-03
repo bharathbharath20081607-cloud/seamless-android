@@ -90,6 +90,10 @@ object PrivacyPreferenceManager {
     fun setAlwaysRouteCallsOverTor(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ALWAYS_TOR_CALLS, enabled).apply()
         _alwaysRouteCallsOverTor.value = enabled
+        runCatching {
+            com.seamless.android.net.TorMessagingService.getInstance(context.applicationContext)
+                .onStrictTorModeChanged(enabled)
+        }
     }
 
     /** User-friendly label for the current TTL */
