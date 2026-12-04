@@ -1129,13 +1129,27 @@ class TorMessagingService private constructor(private val context: Context) {
         val contact = contactManager.addContactFromLink(data)
             ?: contactManager.addContactFromQr(data)
 
-        // Auto-pairing: Always send our contact info to them so bidirectional pairing
-        // succeeds even if one side already existed or missed an earlier exchange.
+        // Auto-pairing: Immediately discover on LAN (if allowed), prefetch v3 HSDir descriptor,
+        // send our contact info, and kick a warm ping so newly-scanned contacts pair fast.
         if (contact != null) {
             if (contact.requiresRendezvous()) {
                 scope.launch { startRendezvousForContact(contact) }
             } else {
-                sendContactExchange(contact.onionAddress)
+                val targetOnion = contact.onionAddress
+                phantomLanBridge.triggerImmediateDiscoveryBurst()
+                scope.launch {
+                    runCatching {
+                        val app = context.applicationContext as? Application
+                        if (app != null) {
+                            TorDaemonManager.getInstance(app).prefetchOnionDescriptors(listOf(targetOnion))
+                        }
+                    }
+                }
+                sendContactExchange(targetOnion)
+                scope.launch {
+                    delay(300L)
+                    runCatching { pingPeer(targetOnion) }
+                }
             }
         }
 
@@ -2176,17 +2190,7 @@ class TorMessagingService private constructor(private val context: Context) {
             }
             if (peersIntroducedOnConnection.add(canonical)) {
                 val myInfo = contactManager.getMyContactInfo()
-                if (circuitManager.isLanDirectConnection(canonical)) {
-                    // Never transmit plaintext CONTACT_EXCHANGE metadata over local Wi-Fi LAN sockets.
-                    val encryptedPing = runCatching {
-                        encryptFrame(canonical, OnionMessageProtocol.createPingFrame()).encode()
-                    }.getOrNull()
-                    if (encryptedPing != null && circuitManager.sendData(canonical, encryptedPing)) {
-                        currentConnId?.let { introducedConnectionIds[canonical] = it }
-                    } else {
-                        peersIntroducedOnConnection.remove(canonical)
-                    }
-                } else if (myInfo.onionAddress.isNotBlank() && !myInfo.requiresRendezvous()) {
+                if (myInfo.onionAddress.isNotBlank() && !myInfo.requiresRendezvous()) {
                     val introFrame = OnionMessageProtocol.createContactExchangeFrame(
                         myOnionAddress = myInfo.onionAddress,
                         myNickname = myInfo.nickname,
@@ -2194,7 +2198,11 @@ class TorMessagingService private constructor(private val context: Context) {
                         myAvatarId = myInfo.avatarId,
                         sequence = getSequenceManager(canonical).nextOutbound()
                     )
-                    if (circuitManager.sendData(canonical, introFrame.encode())) {
+                    val wireIntro = sealContactExchangeFrameIfLan(canonical, introFrame)
+                    val introBytes = wireIntro?.encode() ?: runCatching {
+                        encryptFrame(canonical, OnionMessageProtocol.createPingFrame()).encode()
+                    }.getOrNull()
+                    if (introBytes != null && circuitManager.sendData(canonical, introBytes)) {
                         currentConnId?.let { introducedConnectionIds[canonical] = it }
                     } else {
                         peersIntroducedOnConnection.remove(canonical)
@@ -2510,11 +2518,11 @@ class TorMessagingService private constructor(private val context: Context) {
             return
         }
         try {
-            socket.soTimeout = 10_000
+            socket.soTimeout = 25_000
             val input = java.io.DataInputStream(socket.inputStream)
 
             val data = try {
-                withTimeout(20_000L) {
+                withTimeout(30_000L) {
                     withContext(Dispatchers.IO) {
                         readFirstIncomingFrame(input)
                     }
@@ -2545,7 +2553,7 @@ class TorMessagingService private constructor(private val context: Context) {
                 OnionMessageProtocol.FrameType.CONTACT_EXCHANGE -> {
                     // CONTACT_EXCHANGE is only allowed to supply a missing onion or create a new contact;
                     // never allow an unauthenticated frame to hijack a pinned contact's socket/route.
-                    val exchange = OnionMessageProtocol.ContactExchange.fromBytes(frame.payload)
+                    val exchange = decodeContactExchangePayload(frame.payload)
                     if (exchange != null) {
                         val existingContact = contactManager.getContactByPublicKey(exchange.publicKey)
                         var peerOnion = exchange.onionAddress
@@ -3111,24 +3119,7 @@ class TorMessagingService private constructor(private val context: Context) {
             if (introducedOnThisConnection) {
                 try {
                     val myInfo = contactManager.getMyContactInfo()
-                    if (circuitManager.isLanDirectConnection(recipientOnion)) {
-                        // Never emit plaintext CONTACT_EXCHANGE over local Wi-Fi LAN sockets.
-                        val encryptedPing = runCatching {
-                            encryptFrame(recipientOnion, OnionMessageProtocol.createPingFrame()).encode()
-                        }.getOrNull()
-                        introductionReady = encryptedPing != null && circuitManager.sendData(recipientOnion, encryptedPing)
-                        if (introductionReady) {
-                            currentConnectionId?.let { introducedConnectionIds[recipientOnion] = it }
-                            Log.i(TAG, "📤 Auto-sent encrypted STDP v2 PING intro on LAN socket to ${redactEndpoint(recipientOnion)}")
-                            scope.launch {
-                                delay(1500)
-                                sendMailboxExchange(recipientOnion)
-                            }
-                        } else {
-                            peersIntroducedOnConnection.remove(recipientOnion)
-                            Log.w(TAG, "Encrypted LAN intro write failed for ${redactEndpoint(recipientOnion)}")
-                        }
-                    } else if (myInfo.onionAddress.isBlank() || myInfo.requiresRendezvous()) {
+                    if (myInfo.onionAddress.isBlank() || myInfo.requiresRendezvous()) {
                         // Guard: don't send CONTACT_EXCHANGE with empty onion address.
                         // If our hidden service hasn't published yet, record pending intro
                         // and let the next queue cycle (or HS readiness observer) retry.
@@ -3149,10 +3140,19 @@ class TorMessagingService private constructor(private val context: Context) {
                         } else {
                             baseIntroFrame
                         }
-                        introductionReady = circuitManager.sendData(recipientOnion, introFrame.encode())
+                        val wireIntro = sealContactExchangeFrameIfLan(recipientOnion, introFrame)
+                        val introBytes = wireIntro?.encode() ?: runCatching {
+                            encryptFrame(recipientOnion, OnionMessageProtocol.createPingFrame()).encode()
+                        }.getOrNull()
+                        introductionReady = introBytes != null && circuitManager.sendData(recipientOnion, introBytes)
                         if (introductionReady) {
                             currentConnectionId?.let { introducedConnectionIds[recipientOnion] = it }
-                            Log.i(TAG, "📤 Auto-sent CONTACT_EXCHANGE on new outbound connection to ${redactEndpoint(recipientOnion)}")
+                            val modeLabel = if (circuitManager.isLanDirectConnection(recipientOnion)) {
+                                if (wireIntro != null) "STMB v2 sealed CONTACT_EXCHANGE on LAN" else "STDP v2 PING on LAN"
+                            } else {
+                                "CONTACT_EXCHANGE"
+                            }
+                            Log.i(TAG, "📤 Auto-sent $modeLabel on new outbound connection to ${redactEndpoint(recipientOnion)}")
                             scope.launch {
                                 delay(1500)
                                 sendMailboxExchange(recipientOnion)
@@ -3295,11 +3295,6 @@ class TorMessagingService private constructor(private val context: Context) {
             try {
                 val decodedQueuedType = OnionMessageProtocol.OnionFrame.decode(message.frameData)?.frameType
                 if (decodedQueuedType == OnionMessageProtocol.FrameType.CONTACT_EXCHANGE) {
-                    if (circuitManager.isLanDirectConnection(recipientOnion)) {
-                        // Never send unencrypted CONTACT_EXCHANGE over a direct Wi-Fi LAN socket.
-                        messageQueue.deferAcknowledgementRetry(message.id)
-                        continue
-                    }
                     if (introducedOnThisConnection && introductionReady) {
                         // Keep awaiting remote ACK or reverse CONTACT_EXCHANGE instead of
                         // dropping the pairing frame immediately after writing to local SOCKS.
@@ -3450,26 +3445,43 @@ class TorMessagingService private constructor(private val context: Context) {
                     (fastFrame.frameType == OnionMessageProtocol.FrameType.CALL_AUDIO ||
                         fastFrame.frameType == OnionMessageProtocol.FrameType.CALL_VIDEO)
                 ) {
-                    val decryptedFrame = if (isAlreadyDecrypted) {
+                    val outerAuthenticated = isAlreadyDecrypted || isDirectSealedPayload(fastFrame.payload)
+                    val mediaFrame = if (isAlreadyDecrypted) {
                         fastFrame
-                    } else {
+                    } else if (isDirectSealedPayload(fastFrame.payload)) {
                         runCatching { decryptFrame(senderOnion, data) }.getOrNull() ?: return false
+                    } else {
+                        // sendCallAudioFrame / sendCallVideoFramesBurst transmit payloads already
+                        // AES-256-GCM encrypted with per-call PFS keys (0x5A/0x5B/0x5C) or group
+                        // SFrame sender keys (0x5D/0x5E/0x5F) to fit inside a single 514B Tor cell.
+                        val magic = fastFrame.payload.firstOrNull() ?: return false
+                        val isKnownCallCiphertext = magic == 0x5A.toByte() ||
+                            magic == 0x5B.toByte() ||
+                            magic == 0x5C.toByte() ||
+                            com.seamless.android.crypto.AegisGroupCallCrypto.isGroupMediaMagic(magic)
+                        if (!isKnownCallCiphertext) {
+                            Log.w(TAG, "Dropped unrecognized call media frame from ${redactEndpoint(senderOnion)}")
+                            return false
+                        }
+                        fastFrame
                     }
-                    markPeerResponsive(senderOnion)
+                    if (outerAuthenticated) {
+                        markPeerResponsive(senderOnion)
+                    }
                     val cm = com.seamless.android.call.SeamlessCallManager.getInstance(context)
-                    if (decryptedFrame.frameType == OnionMessageProtocol.FrameType.CALL_VIDEO) {
+                    if (mediaFrame.frameType == OnionMessageProtocol.FrameType.CALL_VIDEO) {
                         cm.onIncomingTorCallVideo(
                             senderOnion,
-                            decryptedFrame.sequence,
-                            decryptedFrame.timestamp,
-                            decryptedFrame.payload
+                            mediaFrame.sequence,
+                            mediaFrame.timestamp,
+                            mediaFrame.payload
                         )
                     } else {
                         cm.onIncomingTorCallAudio(
                             senderOnion,
-                            decryptedFrame.sequence,
-                            decryptedFrame.timestamp,
-                            decryptedFrame.payload
+                            mediaFrame.sequence,
+                            mediaFrame.timestamp,
+                            mediaFrame.payload
                         )
                     }
                     return true
@@ -3514,7 +3526,7 @@ class TorMessagingService private constructor(private val context: Context) {
 
                 // Check for duplicates
                 if (deduplicator.isDuplicate(frame.messageId)) {
-                    val canonicalPeer = OnionMessageProtocol.ContactExchange.fromBytes(frame.payload)
+                    val canonicalPeer = decodeContactExchangePayload(frame.payload)
                         ?.onionAddress
                         ?.let { OnionContactManager.OnionContact.canonicalizeOnionEndpoint(it) }
                         ?.takeIf { it.isNotBlank() }
@@ -3730,7 +3742,7 @@ class TorMessagingService private constructor(private val context: Context) {
      * Automatically adds the sender as a contact
      */
     private suspend fun handleContactExchange(senderOnion: String, frame: OnionMessageProtocol.OnionFrame) {
-        val exchange = OnionMessageProtocol.ContactExchange.fromBytes(frame.payload)
+        val exchange = decodeContactExchangePayload(frame.payload)
         if (exchange == null) {
             Log.w(TAG, "Failed to parse contact exchange from ${redactEndpoint(senderOnion)}")
             return
@@ -4817,6 +4829,65 @@ class TorMessagingService private constructor(private val context: Context) {
                 msg.frameData[33] == OnionMessageProtocol.FrameType.SYNC_BATCH.code)
     }
 
+    /**
+     * When sending CONTACT_EXCHANGE over a direct local Wi-Fi LAN socket, wrap the inner
+     * ContactExchange bytes in an STMB v2 Noise-IK sealed box so local Wi-Fi sniffers see zero
+     * metadata while the recipient opens it in O(1) using only its static private key.
+     * Returns null if on a LAN socket and sealing is impossible (fail-closed on LAN).
+     */
+    private fun sealContactExchangeFrameIfLan(
+        recipientOnion: String,
+        introFrame: OnionMessageProtocol.OnionFrame
+    ): OnionMessageProtocol.OnionFrame? {
+        if (!circuitManager.isLanDirectConnection(recipientOnion)) {
+            return introFrame
+        }
+        if (introFrame.payload.size >= MAILBOX_SEALED_MAGIC.size &&
+            introFrame.payload.copyOfRange(0, MAILBOX_SEALED_MAGIC.size).contentEquals(MAILBOX_SEALED_MAGIC)
+        ) {
+            return introFrame
+        }
+        val recipientPubHex = contactManager.getContactByOnion(recipientOnion)?.publicKey
+            ?.takeIf { it.length == 64 }
+            ?: return null
+        return try {
+            val recipientPub = hexStringToByteArray(recipientPubHex)
+            val localKeyPair = cachedLocalStaticKeyPair
+                ?: SecureIdentityStateManager(context).loadStaticKey()?.also { cachedLocalStaticKeyPair = it }
+                ?: return null
+            val sealed = com.seamless.android.crypto.AegisTorCrypto.sealMailboxV2(
+                plaintext = introFrame.payload,
+                senderStaticPriv = localKeyPair.first,
+                senderStaticPub = localKeyPair.second,
+                recipientStaticPub = recipientPub
+            )
+            introFrame.copy(payload = sealed)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to seal LAN CONTACT_EXCHANGE for ${redactEndpoint(recipientOnion)}: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Decodes a CONTACT_EXCHANGE payload whether it arrived as an STMB v2 sealed box (LAN)
+     * or raw ContactExchange bytes (inside an end-to-end encrypted v3 Tor onion circuit).
+     * Verifies that sealed payloads match their Noise-IK authenticated sender key.
+     */
+    private fun decodeContactExchangePayload(rawPayload: ByteArray): OnionMessageProtocol.ContactExchange? {
+        if (rawPayload.size >= MAILBOX_SEALED_MAGIC.size &&
+            rawPayload.copyOfRange(0, MAILBOX_SEALED_MAGIC.size).contentEquals(MAILBOX_SEALED_MAGIC)
+        ) {
+            val (plain, authSenderKey) = decryptSealedMailboxPayloadWithSender(rawPayload) ?: return null
+            val exchange = OnionMessageProtocol.ContactExchange.fromBytes(plain) ?: return null
+            if (authSenderKey.isNullOrBlank() || !exchange.publicKey.equals(authSenderKey, ignoreCase = true)) {
+                Log.w(TAG, "Rejected sealed CONTACT_EXCHANGE with mismatched authenticated sender key")
+                return null
+            }
+            return exchange
+        }
+        return OnionMessageProtocol.ContactExchange.fromBytes(rawPayload)
+    }
+
     private fun prepareDirectFrameForDelivery(
         recipientOnion: String,
         message: OnionMessageQueue.QueuedMessage
@@ -4826,7 +4897,10 @@ class TorMessagingService private constructor(private val context: Context) {
             ?: return rawData
 
         if (frame.frameType == OnionMessageProtocol.FrameType.CONTACT_EXCHANGE) {
-            return frame.copy(timestamp = System.currentTimeMillis()).encode()
+            val refreshed = frame.copy(timestamp = System.currentTimeMillis())
+            val wireFrame = sealContactExchangeFrameIfLan(recipientOnion, refreshed)
+                ?: throw IllegalStateException("Cannot send plaintext CONTACT_EXCHANGE over LAN without recipient key")
+            return wireFrame.encode()
         }
 
         if (isDirectSealedPayload(frame.payload)) {

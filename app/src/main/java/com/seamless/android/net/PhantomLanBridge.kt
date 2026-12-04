@@ -298,8 +298,10 @@ class PhantomLanBridge(
         val contacts = contactManager.getAllContacts()
         for (contact in contacts) {
             if (contact.requiresRendezvous()) continue
-            // SECURITY: Only emit/accept LAN beacons for explicitly VERIFIED contacts with a known 64-hex key
-            if (contact.effectiveTrustState() != TorContactTrustState.VERIFIED) continue
+            // Allow active/newly-scanned contacts (UNVERIFIED or VERIFIED) with a valid 64-hex key,
+            // while refusing BLOCKED or KEY_CHANGED peers.
+            val trust = contact.effectiveTrustState()
+            if (trust == TorContactTrustState.BLOCKED || trust == TorContactTrustState.KEY_CHANGED) continue
             val keys = getOrDerivePairwiseKeys(contact.publicKey) ?: continue
             val packetBytes = sealBeaconPacket(keys.txKey, tcpPort) ?: continue
             for (bcast in broadcastAddresses) {
@@ -354,8 +356,10 @@ class PhantomLanBridge(
         val contacts = contactManager.getAllContacts()
         for (contact in contacts) {
             if (contact.requiresRendezvous()) continue
-            // SECURITY: Only emit/accept LAN beacons for explicitly VERIFIED contacts with a known 64-hex key
-            if (contact.effectiveTrustState() != TorContactTrustState.VERIFIED) continue
+            // Allow active/newly-scanned contacts (UNVERIFIED or VERIFIED) with a valid 64-hex key,
+            // while refusing BLOCKED or KEY_CHANGED peers.
+            val trust = contact.effectiveTrustState()
+            if (trust == TorContactTrustState.BLOCKED || trust == TorContactTrustState.KEY_CHANGED) continue
             val keys = getOrDerivePairwiseKeys(contact.publicKey) ?: continue
             val plain = openBeaconPacket(keys.rxKey, nonce, ciphertext) ?: continue
             if (plain.size != PLAINTEXT_BYTES) continue

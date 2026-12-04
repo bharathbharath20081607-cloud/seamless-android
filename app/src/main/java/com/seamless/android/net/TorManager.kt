@@ -250,8 +250,6 @@ object TorManager {
 
         if (status.mode != TorMode.OFF &&
             status.running &&
-            status.bootstrapPercent >= 100 &&
-            status.state == TorState.RUNNING &&
             primary != null
         ) {
             return primary
@@ -425,11 +423,16 @@ object TorManager {
                     val config = pt.initialize()
                     activeTransportStrategy = config.strategy
 
-                    if (config.strategy != CensorshipDetector.TransportStrategy.VANILLA) {
+                    val bridgesStrictlyRequired =
+                        config.strategy != CensorshipDetector.TransportStrategy.VANILLA &&
+                            (!pt.autoDetectionEnabled ||
+                                CensorshipDetector.getInstance(application).isKnownCensoredCountry())
+
+                    if (bridgesStrictlyRequired) {
                         Log.i(TAG, "🌍 Censorship active (${config.strategy.name}, ${config.bridges.size} bridges) — refusing unbridged Arti fallback")
                         return
                     } else {
-                        Log.i(TAG, "✅ No censorship detected — Arti fallback allowed")
+                        Log.i(TAG, "✅ No mandatory bridge restriction — Arti fallback allowed")
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "⚠️ Censorship detection failed, defaulting to vanilla: ${e.message}")
@@ -651,7 +654,8 @@ object TorManager {
                     Log.i(TAG, "✅ SOCKS proxy listening — bootstrapping in progress")
                 }
             }
-            s.contains("Sufficiently bootstrapped", ignoreCase = true) -> {
+            s.contains("Sufficiently bootstrapped", ignoreCase = true) ||
+                s.contains("We have found that guard [scrubbed] is usable.", ignoreCase = true) -> {
                 if (socksAddr == null) {
                     socksAddr = InetSocketAddress("127.0.0.1", currentSocksPort)
                 }

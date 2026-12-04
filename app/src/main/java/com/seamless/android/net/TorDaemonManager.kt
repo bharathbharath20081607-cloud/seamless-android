@@ -301,9 +301,11 @@ class TorDaemonManager private constructor(private val application: Application)
                 ?.distinct()
                 .orEmpty()
             val requiresBridges = ptConfig != null &&
-                ptConfig.strategy != CensorshipDetector.TransportStrategy.VANILLA
+                ptConfig.strategy != CensorshipDetector.TransportStrategy.VANILLA &&
+                (!ptManager.autoDetectionEnabled ||
+                    CensorshipDetector.getInstance(application).isKnownCensoredCountry())
 
-            if (sanitizedBridges.isNotEmpty()) {
+            if (sanitizedBridges.isNotEmpty() && (requiresBridges || ptConfig?.strategy == CensorshipDetector.TransportStrategy.VANILLA)) {
                 val bridgeResult = runCatching {
                     wrapper.enableBridges(sanitizedBridges)
                     if (ptConfig?.strategy == CensorshipDetector.TransportStrategy.WEBTUNNEL &&
@@ -326,6 +328,9 @@ class TorDaemonManager private constructor(private val application: Application)
                             error = "Bridge configuration failed (${ptConfig?.strategy?.name}): ${err?.message ?: "unknown"}"
                         )
                         return@withContext false
+                    } else {
+                        runCatching { wrapper.disableBridges() }
+                        Log.w(TAG, "⚠️ Optional bridge setup failed — falling back cleanly to direct Tor")
                     }
                 } else {
                     Log.i(TAG, "🌉 Applied ${sanitizedBridges.size} sanitized bridge(s) via ControlPort")
@@ -347,14 +352,14 @@ class TorDaemonManager private constructor(private val application: Application)
             applyMobileTorConfig()
             applyIpv6Preference(wrapper)
 
-            // Pre-register ADD_ONION on the local control socket immediately so the
-            // user's .onion address, QR code, and share link are ready without waiting
-            // for full network bootstrap.
-            scheduleHiddenServicePublish("daemon-started")
-            
-            // Enable networking and ensure Tor is active (not dormant)
+            // Enable networking and wake Tor BEFORE ADD_ONION so the hidden service
+            // descriptor upload is never wedged behind DisableNetwork=1.
             wrapper.enableNetwork(true)
             sendControlCommands(listOf("SIGNAL ACTIVE"))
+
+            // Register ADD_ONION on the local control socket immediately so the user's
+            // .onion address, QR code, and share link are ready without delay.
+            scheduleHiddenServicePublish("daemon-started")
             
             Log.i(TAG, "🚀 Tor daemon started successfully")
             true
@@ -818,6 +823,13 @@ class TorDaemonManager private constructor(private val application: Application)
         if (!wrapper.isTorRunning) return@withContext
         handoverMutex.withLock {
             try {
+                if (!reachedConnectedThisStart) {
+                    Log.i(TAG, "🔄 Network changed during initial bootstrap — refreshing IPv4/IPv6 without disabling Tor")
+                    applyIpv6Preference(wrapper)
+                    wrapper.enableNetwork(true)
+                    sendControlCommands(listOf("SETCONF DormantCanceledByStartup=1", "SIGNAL ACTIVE"))
+                    return@withLock
+                }
                 Log.i(TAG, "🔄 Resetting Tor circuits for network handover (SIGNAL ACTIVE, preserving HS)")
                 runCatching { wrapper.enableNetwork(false) }
                 delay(250)
@@ -838,27 +850,32 @@ class TorDaemonManager private constructor(private val application: Application)
     
     /**
      * Republish hidden service with retry logic.
-     * Ensures ADD_ONION is registered without destructively tearing down an active service.
+     * Skips teardown when HS descriptor upload is confirmed; otherwise tears down
+     * any wedged pre-network ADD_ONION registration and re-adds with the exact same
+     * persistent v3 Ed25519 private key so C-Tor immediately uploads to HSDirs.
      */
     suspend fun republishHiddenServiceWithRetry(maxAttempts: Int = 3): Boolean {
         if (!isRunning.get() || _status.value.state != DaemonState.CONNECTED) return false
 
-        val alreadyRegistered = publishMutex.withLock {
+        val alreadyUploaded = publishMutex.withLock {
             val existing = hiddenServiceProps
             if (existing != null && existing.onion.isNotBlank() && torWrapper?.isTorRunning == true) {
                 val normalized = normalizeOnionKey(existing.onion)
                 if (uploadedOnions.contains(normalized)) {
                     Log.d(TAG, "✅ Hidden service ${existing.onion.take(12)}...onion descriptor already uploaded — skipping republish")
+                    true
                 } else {
-                    Log.d(TAG, "♻️ Hidden service ${existing.onion.take(12)}...onion already registered — waking Tor to refresh descriptor")
-                    sendControlCommands(listOf("SIGNAL ACTIVE"))
+                    Log.w(TAG, "♻️ Hidden service ${existing.onion.take(12)}...onion has not confirmed HSDir upload — re-registering ADD_ONION")
+                    uploadedOnions.remove(normalized)
+                    runCatching { torWrapper?.removeHiddenService(existing.onion) }
+                    hiddenServiceProps = null
+                    false
                 }
-                true
             } else {
                 false
             }
         }
-        if (alreadyRegistered) return true
+        if (alreadyUploaded) return true
 
         for (attempt in 1..maxAttempts) {
             val onion = try {
@@ -1012,13 +1029,14 @@ class TorDaemonManager private constructor(private val application: Application)
     /**
      * Re-applies mobile-tuned C-Tor parameters over the authenticated ControlPort
      * because onionwrapper's wrapper.start() overwrites torrc on disk.
-     * Enables Proposal 304 ExtendedErrors + IsolateSOCKSAuth/IsolateDestAddr/IsolateDestPort.
+     * Note: do NOT send SETCONF SocksPort at runtime — onionwrapper already binds
+     * SocksPort 19050 (which enables IsolateSOCKSAuth by default in C-Tor), and
+     * re-setting SocksPort closes/rebinds the listener and drops active dials.
      */
     private fun applyMobileTorConfig() {
         val ok = sendControlCommands(
             listOf(
-                "SETCONF SocksPort=\"127.0.0.1:$HIDDEN_SERVICE_SOCKS_PORT IsolateSOCKSAuth IsolateDestAddr IsolateDestPort ExtendedErrors\"",
-                "SETCONF KeepalivePeriod=25 NewCircuitPeriod=20 MaxCircuitDirtiness=600 LearnCircuitBuildTimeout=1 NumEntryGuards=2 SocksTimeout=65 DormantCanceledByStartup=1 ConnectionPadding=auto UseMicrodescriptors=1"
+                "SETCONF KeepalivePeriod=25 NewCircuitPeriod=20 MaxCircuitDirtiness=600 LearnCircuitBuildTimeout=1 NumEntryGuards=2 SocksTimeout=45 CircuitStreamTimeout=20 DormantCanceledByStartup=1 ConnectionPadding=auto UseMicrodescriptors=1"
             )
         )
         runCatching {
@@ -1027,7 +1045,7 @@ class TorDaemonManager private constructor(private val application: Application)
             )
         }
         if (ok) {
-            Log.i(TAG, "⚙️ Applied mobile C-Tor 0.4.9 + Proposal 304 ExtendedErrors + Conflux tuning via ControlPort")
+            Log.i(TAG, "⚙️ Applied mobile C-Tor 0.4.9 + Conflux tuning via ControlPort")
         }
     }
 
@@ -1123,21 +1141,23 @@ class TorDaemonManager private constructor(private val application: Application)
         healthJob?.cancel()
         
         healthJob = scope.launch {
-            // Wait 2 minutes for initial descriptor upload
-            delay(120_000)
+            // Check quickly (25s) so any failed pre-network ADD_ONION upload self-heals rapidly
+            delay(25_000)
             
             while (isActive && isRunning.get()) {
                 val currentOnion = hiddenServiceProps?.onion?.let(::normalizeOnionKey)
                 val isUploaded = !currentOnion.isNullOrEmpty() && uploadedOnions.contains(currentOnion)
                 if (!isUploaded) {
-                    Log.w(TAG, "⚠️ HS descriptor not confirmed uploaded — forcing republish")
+                    Log.w(TAG, "⚠️ HS descriptor not confirmed uploaded — forcing clean ADD_ONION republish")
                     try {
                         republishHiddenServiceWithRetry()
                     } catch (e: Exception) {
                         Log.e(TAG, "Health check republish failed: ${e.message}")
                     }
+                    delay(45_000)
+                } else {
+                    delay(300_000)
                 }
-                delay(600_000)
             }
         }
     }

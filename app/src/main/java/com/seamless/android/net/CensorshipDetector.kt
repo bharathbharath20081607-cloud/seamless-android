@@ -124,24 +124,40 @@ class CensorshipDetector private constructor(private val context: Context) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /**
+     * Returns true if the current (or provided) country is in the OONI-derived
+     * list of jurisdictions known to censor vanilla Tor.
+     */
+    fun isKnownCensoredCountry(countryCode: String? = null): Boolean {
+        val country = (countryCode ?: detectCountryCode()).uppercase()
+        return COUNTRIES_BLOCKING_TOR.containsKey(country)
+    }
+
+    /**
      * Detect the best transport strategy for the current network.
      *
      * Order:
-     * 1. Check cache (valid for 24 hours)
-     * 2. Check country-based heuristic
-     * 3. Run vanilla Tor connectivity probe
-     * 4. If vanilla blocked, try obfs4 → meek → snowflake
+     * 1. Check cache (ignoring stale non-country-pinned false-positive blocks)
+     * 2. Check country-based heuristic (OONI-derived)
+     * 3. Default immediately to VANILLA in non-censoring regions without blocking
+     *    startup on raw-IPv4 directory authority probes (which fail on mobile NAT64/464XLAT).
+     *    Explicit active probing remains available via [forceRedetect].
      */
     suspend fun detectBestTransport(countryCode: String? = null): DetectionResult {
-        // Check cache first
+        // Check cache first — discard stale false-positive OBFS4 caches for non-censoring countries
         val cached = getCachedResult()
         if (cached != null) {
-            Log.i(TAG, "Using cached transport strategy: ${cached.strategy}")
-            _detectionResult.value = cached
-            return cached
+            val isCountryPinned = cached.countryCode != null && COUNTRIES_BLOCKING_TOR.containsKey(cached.countryCode)
+            if (cached.vanillaBlocked && !isCountryPinned) {
+                Log.i(TAG, "🧹 Clearing stale non-country-pinned censorship cache (${cached.strategy}, country=${cached.countryCode})")
+                clearCache()
+            } else {
+                Log.i(TAG, "Using cached transport strategy: ${cached.strategy}")
+                _detectionResult.value = cached
+                return cached
+            }
         }
 
-        val country = countryCode ?: detectCountryCode()
+        val country = (countryCode ?: detectCountryCode()).uppercase()
         Log.i(TAG, "🔍 Detecting censorship for country: $country")
 
         // Country-based heuristic — never leak clearnet probes to Tor directory authorities
@@ -160,24 +176,38 @@ class CensorshipDetector private constructor(private val context: Context) {
             return result
         }
 
-        // Avoid leaking clearnet TCP probes to Tor directory authorities when country is unknown
-        // (e.g., SIM-less tablets in censored regions). Default to VANILLA without probing DA IPs;
-        // explicit forceRedetect() can still probe if the user requests active network detection.
-        if (country == "UNKNOWN") {
-            Log.i(TAG, "🌍 Country unknown — skipping clearnet Tor DA probe and defaulting to VANILLA")
+        // Fast-path VANILLA for non-censoring countries and UNKNOWN: avoids blocking startup
+        // for 10–30s or falsely triggering a 24h bridge lockout on cellular NAT64/464XLAT networks.
+        Log.i(TAG, "✅ Country $country not in known-censored list — selecting VANILLA immediately")
+        val result = DetectionResult(
+            strategy = TransportStrategy.VANILLA,
+            countryCode = country,
+            vanillaBlocked = false,
+            probeLatencyMs = 0
+        )
+        _detectionResult.value = result
+        return result
+    }
+
+    /**
+     * Force active network re-detection (ignoring cache).
+     */
+    suspend fun forceRedetect(countryCode: String? = null): DetectionResult {
+        clearCache()
+        val country = (countryCode ?: detectCountryCode()).uppercase()
+        val countryStrategy = COUNTRIES_BLOCKING_TOR[country]
+        if (countryStrategy != null) {
             val result = DetectionResult(
-                strategy = TransportStrategy.VANILLA,
+                strategy = countryStrategy,
                 countryCode = country,
-                vanillaBlocked = false,
+                vanillaBlocked = true,
                 probeLatencyMs = 0
             )
+            cacheResult(result)
             _detectionResult.value = result
             return result
         }
 
-        // No country heuristic — probe connectivity
-        // PRODUCTION FIX: First check if we have any internet at all.
-        // If there is NO internet, we should NOT assume censorship.
         val hasInternet = probeInternetConnectivity()
         if (!hasInternet) {
             Log.w(TAG, "📡 No internet connectivity detected — defaulting to VANILLA (not caching)")
@@ -187,8 +217,6 @@ class CensorshipDetector private constructor(private val context: Context) {
                 vanillaBlocked = false,
                 probeLatencyMs = 0
             )
-            // Do NOT cache this result — it's a transient no-internet state.
-            // We want to re-probe once connectivity is restored.
             _detectionResult.value = result
             return result
         }
@@ -198,7 +226,6 @@ class CensorshipDetector private constructor(private val context: Context) {
         val probeLatency = System.currentTimeMillis() - probeStart
 
         val strategy = if (vanillaWorks) TransportStrategy.VANILLA else TransportStrategy.OBFS4
-
         val result = DetectionResult(
             strategy = strategy,
             countryCode = country,
@@ -208,16 +235,8 @@ class CensorshipDetector private constructor(private val context: Context) {
         cacheResult(result)
         _detectionResult.value = result
 
-        Log.i(TAG, "🔍 Detection result: strategy=${result.strategy}, vanillaBlocked=${result.vanillaBlocked}")
+        Log.i(TAG, "🔍 Active re-detection result: strategy=${result.strategy}, vanillaBlocked=${result.vanillaBlocked}")
         return result
-    }
-
-    /**
-     * Force re-detection (ignoring cache)
-     */
-    suspend fun forceRedetect(countryCode: String? = null): DetectionResult {
-        clearCache()
-        return detectBestTransport(countryCode)
     }
 
     /**
