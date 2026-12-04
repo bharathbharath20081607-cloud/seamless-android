@@ -69,7 +69,7 @@ class TorCircuitManager private constructor(private val context: Context) {
         private const val TOR_SOCKET_BUFFER_BYTES = 262_144
         private const val LAN_SOCKET_BUFFER_BYTES = 524_288
         private const val STREAM_BUFFER_BYTES = 131_072
-        private const val HEDGE_STAGGER_MS = 6_500L
+        private const val HEDGE_STAGGER_MS = 1_800L
         // Mid-frame stall tolerance: this many consecutive read timeouts inside a
         // single frame are tolerated before the connection is declared broken.
         private const val MAX_MID_FRAME_STALLS = 3
@@ -862,7 +862,7 @@ class TorCircuitManager private constructor(private val context: Context) {
             } catch (e: TorSocksException) {
                 try { pendingSocket?.close() } catch (_: Exception) {}
                 lastError = e
-                if (e.isFatal || e.isPeerOffline) throw e
+                if (e.isFatal) throw e
                 if (attempt + 1 < maxAttempts) {
                     delay(500L)
                 }
@@ -1017,9 +1017,9 @@ class TorCircuitManager private constructor(private val context: Context) {
             } catch (e: Throwable) {
                 runCatching { pendingRef.get()?.close() }
                 errors[slot] = e
-                // On Proposal 304 fatal (0xF1/F4/F5/F6) or peer-offline (0xF0) errors,
-                // fail fast immediately without launching a redundant second hedge circuit.
-                if (e is TorSocksException && (e.isFatal || e.isPeerOffline)) {
+                // Only fail fast on permanently fatal Proposal 304 errors (0xF1/F4/F5/F6).
+                // Do NOT abort hedging on 0xF0 (descriptor not yet propagated across all 6 HSDirs).
+                if (e is TorSocksException && e.isFatal) {
                     winner.completeExceptionally(e)
                     startSecondDial.complete(Unit)
                     return
@@ -1036,7 +1036,7 @@ class TorCircuitManager private constructor(private val context: Context) {
             withTimeoutOrNull(HEDGE_STAGGER_MS) { startSecondDial.await() }
             val err1 = errors[1]
             if (!isActive || winner.isCompleted ||
-                (err1 is TorSocksException && (err1.isFatal || err1.isPeerOffline))
+                (err1 is TorSocksException && err1.isFatal)
             ) {
                 if (!winner.isCompleted && err1 != null) {
                     winner.completeExceptionally(err1)

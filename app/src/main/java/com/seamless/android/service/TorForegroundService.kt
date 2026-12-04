@@ -84,6 +84,7 @@ class TorForegroundService : Service() {
     }
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val handledInitialStart = java.util.concurrent.atomic.AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
     private var dozeReceiver: BroadcastReceiver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -155,6 +156,12 @@ class TorForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand")
+        // Initial launch is already handled by onCreate() -> startTorMessaging().
+        // Calling enableNetwork(true)/onNetworkRestored() milliseconds later clobbers
+        // C-Tor's initial bootstrap sequence.
+        if (handledInitialStart.compareAndSet(false, true)) {
+            return START_STICKY
+        }
         serviceScope.launch {
             runCatching {
                 val messaging = TorMessagingService.getInstance(applicationContext)
@@ -162,9 +169,11 @@ class TorForegroundService : Service() {
                 if (st == TorMessagingService.ServiceState.STOPPED || st == TorMessagingService.ServiceState.ERROR) {
                     Log.i(TAG, "🚀 Restarting TorMessagingService from onStartCommand (state=$st)")
                     messaging.start()
-                } else {
+                } else if (st == TorMessagingService.ServiceState.RUNNING) {
                     TorDaemonManager.getInstance(applicationContext as Application).enableNetwork(true)
                     messaging.onNetworkRestored()
+                } else {
+                    Log.d(TAG, "⏳ TorMessagingService already starting (state=$st) — skipping redundant wake")
                 }
             }
         }
@@ -325,9 +334,17 @@ class TorForegroundService : Service() {
                 // Coalesce rapid onAvailable + onLost events during Wi-Fi <-> Cellular transitions
                 delay(350L)
                 try {
+                    val daemon = TorDaemonManager.getInstance(applicationContext as Application)
+                    val daemonState = daemon.statusFlow.value.state
+                    if (daemonState == TorDaemonManager.DaemonState.NOT_STARTED ||
+                        daemonState == TorDaemonManager.DaemonState.STARTING ||
+                        daemonState == TorDaemonManager.DaemonState.BOOTSTRAPPING
+                    ) {
+                        Log.d(TAG, "⏳ Skipping Tor handover ($reason) while daemon is in $daemonState")
+                        return@launch
+                    }
                     Log.i(TAG, "🌐 Executing coalesced Tor handover ($reason)")
-                    TorDaemonManager.getInstance(applicationContext as Application)
-                        .resetNetworkForHandover()
+                    daemon.resetNetworkForHandover()
                     TorMessagingService.getInstance(applicationContext).apply {
                         refreshMailboxHost()
                         onNetworkRestored()
