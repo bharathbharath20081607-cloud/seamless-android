@@ -1370,7 +1370,10 @@ fun ShareContactSheet(onDismiss: () -> Unit) {
     val profileManager = remember { com.seamless.android.profile.ProfileManager.getInstance(context) }
     val userProfile by profileManager.currentUserProfile.collectAsState()
     val myContact = remember(hiddenStatus.onionAddress, userProfile) { contactManager.getMyContactInfo() }
-    val hasRealOnion = !myContact.requiresRendezvous()
+    // A saved address identifies this profile, but a new Tor process cannot
+    // receive on it until its hidden service is registered and running.
+    val hasRealOnion = hiddenStatus.state == TorHiddenServiceManager.HiddenServiceState.RUNNING &&
+        OnionContactManager.OnionContact.isValidOnionEndpoint(hiddenStatus.onionAddress)
     val publishError = hiddenStatus.error?.takeIf { it.isNotBlank() }
     val shareData = remember(myContact) { myContact.toShareableLink() }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }

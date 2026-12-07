@@ -140,10 +140,12 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
             daemonStatusJob?.cancel()
             daemonStatusJob = scope.launch {
                 daemonManager.statusFlow.collect { daemonStatus ->
-                    val endpoint = daemonStatus.onionAddress
+                    // Do not expose a persisted onion address as live while a new
+                    // daemon is still bootstrapping. A QR code for that address can
+                    // be saved by another phone but cannot accept a connection yet.
+                    val endpoint = daemonManager.getActiveChatOnionAddress()
                         ?.let(::toOnionEndpoint)
                         .orEmpty()
-                        .ifBlank { _status.value.onionAddress }
                     when (daemonStatus.state) {
                         TorDaemonManager.DaemonState.CONNECTED -> {
                             // Tor is connected - update our status with onion address
@@ -177,9 +179,7 @@ class TorHiddenServiceManager private constructor(private val context: Context) 
                             )
                         }
                         else -> {
-                            if (endpoint.isNotBlank() && _status.value.onionAddress.isBlank()) {
-                                _status.value = _status.value.copy(onionAddress = endpoint)
-                            }
+                            _status.value = _status.value.copy(onionAddress = endpoint)
                         }
                     }
                 }

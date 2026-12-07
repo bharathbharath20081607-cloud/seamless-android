@@ -556,6 +556,17 @@ class TorDaemonManager private constructor(private val application: Application)
         }
     }
 
+    /**
+     * Returns the onion address registered by this running daemon instance.
+     * A persisted address is deliberately not returned here: it identifies the
+     * user, but it does not prove that this process has registered a listener
+     * for it yet.
+     */
+    fun getActiveChatOnionAddress(): String? {
+        val active = hiddenServiceProps?.onion?.trim()?.takeIf { it.isNotBlank() }
+        return active?.takeIf { isRunning.get() && torWrapper?.isTorRunning == true }
+    }
+
     private suspend fun publishHiddenServiceWithRetryInternal(
         reason: String,
         maxAttempts: Int

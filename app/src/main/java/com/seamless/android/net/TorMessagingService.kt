@@ -64,6 +64,10 @@ class TorMessagingService private constructor(private val context: Context) {
         // depositing in the peer's mailbox. The dial itself is never cancelled
         // (see TorCircuitManager.getConnectionWithin), so this only bounds latency.
         private const val INITIAL_DIRECT_DIAL_BUDGET_MS = 4_500L
+        // Pairing has no usable mailbox route until both peers exchange their
+        // mailbox endpoints. Give that first hidden-service rendezvous longer
+        // than an ordinary message before falling back to a retry.
+        private const val INITIAL_PAIRING_DIAL_BUDGET_MS = 15_000L
         // Leave room for the encrypted envelope and fixed Tor frame metadata.
         // Enforce this at queue time so an accepted message is always sendable.
         private const val MAX_DIRECT_TEXT_BYTES = 3_700
@@ -1102,6 +1106,21 @@ class TorMessagingService private constructor(private val context: Context) {
     fun getMyContactInfo(): OnionContactManager.OnionContact {
         return contactManager.getMyContactInfo()
     }
+
+    private fun getLiveMyContactInfo(): OnionContactManager.OnionContact? {
+        val status = hiddenServiceManager.statusFlow.value
+        val endpoint = OnionContactManager.OnionContact
+            .canonicalizeOnionEndpoint(status.onionAddress)
+        if (status.state != TorHiddenServiceManager.HiddenServiceState.RUNNING ||
+            !OnionContactManager.OnionContact.isValidOnionEndpoint(endpoint)
+        ) {
+            return null
+        }
+        return contactManager.getMyContactInfo().copy(
+            onionAddress = endpoint,
+            needsRendezvous = false
+        )
+    }
     
     /**
      * Generate QR code data for contact sharing
@@ -1168,10 +1187,10 @@ class TorMessagingService private constructor(private val context: Context) {
             val canonicalRecipient = OnionContactManager.OnionContact
                 .canonicalizeOnionEndpoint(recipientOnion)
                 .ifBlank { recipientOnion }
-            val myInfo = contactManager.getMyContactInfo()
-            if (myInfo.requiresRendezvous() || myInfo.onionAddress.isBlank()) {
+            val myInfo = getLiveMyContactInfo()
+            if (myInfo == null) {
                 pendingContactExchanges.add(canonicalRecipient)
-                Log.w(TAG, "Queueing contact exchange for ${redactEndpoint(canonicalRecipient)} until our onion address is published")
+                Log.w(TAG, "Queueing contact exchange for ${redactEndpoint(canonicalRecipient)} until our live hidden service is ready")
                 return
             }
             
@@ -1189,7 +1208,6 @@ class TorMessagingService private constructor(private val context: Context) {
             
             // DO NOT ENCRYPT - recipient doesn't have our public key yet!
             // The frame contains our public key, which they need to decrypt future messages
-            lastContactExchangeReplyAt[canonicalRecipient] = System.currentTimeMillis()
             messageQueue.enqueue(
                 recipientOnion = canonicalRecipient,
                 frame = frame,
@@ -3047,12 +3065,20 @@ class TorMessagingService private constructor(private val context: Context) {
             }
         }
 
+        val containsContactExchange = messages.any { queued ->
+            queued.lazyFileSpec == null &&
+                OnionMessageProtocol.OnionFrame.decode(queued.frameData)?.frameType ==
+                OnionMessageProtocol.FrameType.CONTACT_EXCHANGE
+        }
         // Give a first direct onion dial a bounded head start. The dial keeps
         // running in the background after this budget, so a slow cold rendezvous
         // still completes for the next cycle while this message falls through to
         // the encrypted mailbox instead of freezing the whole recipient queue.
         val connection = try {
-            circuitManager.getConnectionWithin(recipientOnion, INITIAL_DIRECT_DIAL_BUDGET_MS)
+            circuitManager.getConnectionWithin(
+                recipientOnion,
+                if (containsContactExchange) INITIAL_PAIRING_DIAL_BUDGET_MS else INITIAL_DIRECT_DIAL_BUDGET_MS
+            )
         } catch (e: Exception) {
             Log.w(TAG, "⚠️ Could not connect to ${redactEndpoint(recipientOnion)}: ${e.message}")
             null
@@ -3118,8 +3144,8 @@ class TorMessagingService private constructor(private val context: Context) {
             introductionReady = !introducedOnThisConnection
             if (introducedOnThisConnection) {
                 try {
-                    val myInfo = contactManager.getMyContactInfo()
-                    if (myInfo.onionAddress.isBlank() || myInfo.requiresRendezvous()) {
+                    val myInfo = getLiveMyContactInfo()
+                    if (myInfo == null) {
                         // Guard: don't send CONTACT_EXCHANGE with empty onion address.
                         // If our hidden service hasn't published yet, record pending intro
                         // and let the next queue cycle (or HS readiness observer) retry.
