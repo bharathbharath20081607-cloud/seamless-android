@@ -29,7 +29,11 @@ class TorAttachmentTransfer(private val context: Context) {
     companion object {
         private const val TAG = "TorAttachmentTransfer"
         const val MAX_IMAGE_BYTES = 8 * 1_024 * 1_024
-        const val MAX_ATTACHMENT_BYTES = 50 * 1_024 * 1_024
+        // Disk-backed attachments are streamed a chunk at a time. Keep the
+        // protocol limit well above ordinary phone videos without accepting an
+        // unbounded allocation from a malformed peer metadata frame.
+        const val MAX_ATTACHMENT_BYTES = 200 * 1_024 * 1_024
+        const val MAX_IN_MEMORY_ATTACHMENT_BYTES = 50 * 1_024 * 1_024
         const val CHUNK_BYTES = 3_840
         const val MAX_PREVIEW_BYTES = 2_600
         const val FOUNTAIN_BLOCK_SIZE = 8
@@ -266,7 +270,7 @@ class TorAttachmentTransfer(private val context: Context) {
         pageCount: Int = 0,
         sha256Hex: String = ""
     ): Meta {
-        require(totalBytes in 1..MAX_ATTACHMENT_BYTES) { "Attachment must be at most 50 MB" }
+        require(totalBytes in 1..MAX_ATTACHMENT_BYTES) { "Attachment exceeds the encrypted Tor transfer limit" }
         val normalizedMimeType = normalizeSupportedMimeType(mimeType.ifBlank { "application/octet-stream" })
         require(senderPublicKey.isBlank() || senderPublicKey.matches(HEX_PUBLIC_KEY)) {
             "Invalid sender identity"
@@ -932,7 +936,9 @@ class TorAttachmentTransfer(private val context: Context) {
     }
 
     fun saveOutgoing(transferId: UUID, bytes: ByteArray, mimeType: String): String {
-        require(bytes.size in 1..MAX_ATTACHMENT_BYTES) { "Attachment must be at most 50 MB" }
+        require(bytes.size in 1..MAX_IN_MEMORY_ATTACHMENT_BYTES) {
+            "This attachment must be streamed from a file instead of memory"
+        }
         val file = finalFile("outgoing", transferId, normalizeSupportedMimeType(mimeType))
         file.writeBytes(bytes)
         return file.absolutePath

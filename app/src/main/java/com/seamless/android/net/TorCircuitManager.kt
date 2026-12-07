@@ -346,6 +346,19 @@ class TorCircuitManager private constructor(private val context: Context) {
         return withTimeoutOrNull(budgetMs) { awaitDialOrIncoming(canonicalKey, dial) }
     }
 
+    /** Starts a cold route without making a caller wait for the rendezvous. */
+    fun ensureConnectionAsync(onionAddress: String) {
+        val canonicalKey = canonicalizePeerKey(onionAddress)
+        if (canonicalKey.isBlank() ||
+            canonicalKey.startsWith("pubkey:") ||
+            canonicalKey.startsWith("rendezvous:") ||
+            activeConnection(canonicalKey) != null
+        ) {
+            return
+        }
+        startDial(canonicalKey)
+    }
+
     private suspend fun awaitDialOrIncoming(
         canonicalKey: String,
         dial: Deferred<PeerConnection?>

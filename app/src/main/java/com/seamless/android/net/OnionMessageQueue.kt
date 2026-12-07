@@ -70,7 +70,7 @@ class OnionMessageQueue private constructor(private val context: Context) {
         // preferences is expensive. Writes are coalesced into one snapshot
         // per debounce window instead of one per state transition.
         const val SAVE_DEBOUNCE_MS = 250L
-        // High-throughput bulk transfer window sized for up to 50 MB documents/videos while
+        // High-throughput bulk transfer window keeps documents and videos moving while
         // still letting small control, chat, and call frames interleave cleanly.
         const val ATTACHMENT_WINDOW_SIZE = 384
         const val ATTACHMENT_DISPATCH_SLICE = 96

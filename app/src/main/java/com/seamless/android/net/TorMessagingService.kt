@@ -1440,7 +1440,7 @@ class TorMessagingService private constructor(private val context: Context) {
         previewBytes = previewBytes
     )
 
-    /** Send a bounded image, voice note, or document (up to 50 MB) over Fountain-Warp Tor frames. */
+    /** Send an encrypted attachment over disk-streamed Fountain-Warp Tor frames. */
     suspend fun sendAttachment(
         contactId: String,
         bytes: ByteArray,
@@ -1477,7 +1477,7 @@ class TorMessagingService private constructor(private val context: Context) {
         )
     }
 
-    /** Zero-RAM disk-streaming attachment sender supporting up to 50 MB files over Fountain-Warp Tor frames. */
+    /** Zero-RAM disk-streaming attachment sender for large files over Fountain-Warp Tor frames. */
     suspend fun sendAttachmentFromFile(
         contactId: String,
         sourceFile: java.io.File,
@@ -2185,9 +2185,13 @@ class TorMessagingService private constructor(private val context: Context) {
             ensureReadLoop(canonical)
             return
         }
-        if (circuitManager.recycleIfSilent(canonical, 8_000L)) {
-            peersIntroducedOnConnection.remove(canonical)
-            introducedConnectionIds.remove(canonical)
+        // A quiet but live Tor socket is normal between calls. Recycling it here
+        // made every later call rebuild its onion rendezvous before it could ring.
+        // Keep the proven route and only begin a cold dial when no route exists.
+        if (circuitManager.hasActiveConnection(canonical)) {
+            ensureReadLoop(canonical)
+        } else {
+            circuitManager.ensureConnectionAsync(canonical)
         }
         circuitManager.ensureBulkConnectionAsync(canonical)
     }

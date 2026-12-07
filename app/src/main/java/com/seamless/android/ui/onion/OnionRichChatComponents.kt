@@ -194,8 +194,8 @@ internal fun prepareDocumentForTor(context: Context, uri: Uri): Result<PreparedD
                 if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) reportedSize = cursor.getLong(sizeIdx)
             }
         }
-    if (reportedSize > TorAttachmentTransfer.MAX_ATTACHMENT_BYTES) {
-        error("File exceeds the 50 MB encrypted Tor limit")
+    if (reportedSize > TorAttachmentTransfer.MAX_IN_MEMORY_ATTACHMENT_BYTES) {
+        error("This picker supports files up to 50 MB; use the streamed file picker for larger files")
     }
     val safeName = TorAttachmentTransfer.sanitizeFileName(fileName)
         .ifBlank { "document_${System.currentTimeMillis()}" }
@@ -208,8 +208,8 @@ internal fun prepareDocumentForTor(context: Context, uri: Uri): Result<PreparedD
             val read = input.read(buf)
             if (read <= 0) break
             total += read
-            if (total > TorAttachmentTransfer.MAX_ATTACHMENT_BYTES) {
-                error("File exceeds the 50 MB encrypted Tor limit")
+            if (total > TorAttachmentTransfer.MAX_IN_MEMORY_ATTACHMENT_BYTES) {
+                error("This picker supports files up to 50 MB; use the streamed file picker for larger files")
             }
             out.write(buf, 0, read)
         }
@@ -428,7 +428,7 @@ internal fun OmniAttachmentSheet(
                 AttachmentTile(
                     icon = Icons.Default.Videocam,
                     title = "Video",
-                    subtitle = "MP4 · 50 MB",
+                    subtitle = "MP4 · up to 200 MB",
                     tint = OnionUi.AccentBlue,
                     modifier = Modifier.weight(1f),
                     onClick = { onDismiss(); onPickVideo() }
@@ -450,7 +450,7 @@ internal fun OmniAttachmentSheet(
                 AttachmentTile(
                     icon = Icons.Default.Description,
                     title = "PDF / File",
-                    subtitle = "50 MB · PDF Studio",
+                    subtitle = "Up to 200 MB · PDF Studio",
                     tint = OnionUi.Indigo,
                     modifier = Modifier.weight(1f),
                     onClick = { onDismiss(); onPickDocument() }
@@ -927,7 +927,7 @@ internal fun SonicWarpRecorderBar(
             if (payload == null || payload.isEmpty()) {
                 Toast.makeText(context, "Recording too short", Toast.LENGTH_SHORT).show()
                 onCancel()
-            } else if (payload.size > TorAttachmentTransfer.MAX_ATTACHMENT_BYTES) {
+            } else if (payload.size > TorAttachmentTransfer.MAX_IN_MEMORY_ATTACHMENT_BYTES) {
                 Toast.makeText(context, "Voice note exceeded maximum size", Toast.LENGTH_SHORT).show()
                 onCancel()
             } else {

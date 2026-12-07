@@ -1921,7 +1921,7 @@ class TorGroupMessaging private constructor(context: Context) {
         require(sourceFile.exists() && sourceFile.isFile) { "Attachment file is missing" }
         val fileLen = sourceFile.length()
         require(fileLen in 1L..TorAttachmentTransfer.MAX_ATTACHMENT_BYTES.toLong()) {
-            "File exceeds the 50 MB encrypted Tor limit"
+            "File exceeds the encrypted Tor transfer limit"
         }
 
         val normalizedMime = TorAttachmentTransfer.normalizeSupportedMimeType(mimeType)

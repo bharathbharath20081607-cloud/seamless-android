@@ -140,7 +140,7 @@ import kotlin.math.roundToInt
 
 /**
  * Sovereign PDF Studio, Pixel-Burned Redactor, and Air-Gapped In-App PDF Reader
- * for up to 50 MB zero-server Tor P2P document sharing.
+ * for disk-streamed zero-server Tor P2P document sharing.
  */
 internal object PdfDocumentTools {
 
@@ -327,7 +327,7 @@ internal object PdfDocumentTools {
                     }
                 }
             if (reportedSize > TorAttachmentTransfer.MAX_ATTACHMENT_BYTES) {
-                error("File exceeds the 50 MB encrypted Tor limit")
+                error("File exceeds the encrypted Tor transfer limit")
             }
             val safeName = TorAttachmentTransfer.sanitizeFileName(fileName)
                 .ifBlank { "document_${System.currentTimeMillis()}" }
@@ -360,7 +360,7 @@ internal object PdfDocumentTools {
                             }
                             total += read
                             if (total > TorAttachmentTransfer.MAX_ATTACHMENT_BYTES) {
-                                error("File exceeds the 50 MB encrypted Tor limit")
+                                error("File exceeds the encrypted Tor transfer limit")
                             }
                             out.write(buf, 0, read)
                             digest.update(buf, 0, read)
@@ -524,7 +524,7 @@ internal object PdfDocumentTools {
             val totalLen = outFile.length()
             if (totalLen <= 0L || totalLen > TorAttachmentTransfer.MAX_ATTACHMENT_BYTES) {
                 runCatching { outFile.delete() }
-                error("Processed PDF exceeds the 50 MB encrypted Tor limit")
+                error("Processed PDF exceeds the encrypted Tor transfer limit")
             }
 
             val digest = MessageDigest.getInstance("SHA-256")

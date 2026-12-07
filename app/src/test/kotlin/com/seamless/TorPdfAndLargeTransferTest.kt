@@ -33,8 +33,8 @@ class TorPdfAndLargeTransferTest {
     private val senderPubHex = "a".repeat(64)
 
     @Test
-    fun metaV6_roundTrips50MbPageCountAndSha256_andRejectsOverLimit() {
-        assertEquals(50 * 1024 * 1024, TorAttachmentTransfer.MAX_ATTACHMENT_BYTES)
+    fun metaV6_roundTripsLargeAttachmentPageCountAndSha256_andRejectsOverLimit() {
+        assertEquals(200 * 1024 * 1024, TorAttachmentTransfer.MAX_ATTACHMENT_BYTES)
 
         val transfer = TorAttachmentTransfer(context)
         val transferId = UUID.randomUUID()
@@ -71,7 +71,7 @@ class TorPdfAndLargeTransferTest {
         } catch (_: IllegalArgumentException) {
             threw = true
         }
-        assertTrue("Expected >50 MB attachment to be rejected", threw)
+        assertTrue("Expected oversized attachment to be rejected", threw)
     }
 
     @Test
