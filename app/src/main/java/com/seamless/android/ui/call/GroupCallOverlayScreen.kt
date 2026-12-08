@@ -137,6 +137,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.seamless.android.call.AudioRoute
 import com.seamless.android.call.CallTransportMode
 import com.seamless.android.call.GroupCallManager
+import com.seamless.android.call.GroupCallAudioMixer
 import com.seamless.android.ui.onion.AudioRoutePickerSheet
 import com.seamless.android.call.GroupCallParticipant
 import com.seamless.android.call.GroupCallReactionEvent
@@ -1040,7 +1041,7 @@ private fun ActiveGroupConferenceScreen(
         )
     }
 
-    // Per-Participant Audio Boost (0-200%) & Connection Sheet
+    // Per-Participant Audio Boost (0-125%) & Connection Sheet
     val inspectedPeer = inspectedPeerOnion?.let { onion ->
         session.participants.firstOrNull { it.onionAddress == onion }
     }
@@ -1080,7 +1081,7 @@ private fun ActiveGroupConferenceScreen(
                     Slider(
                         value = inspectedPeer.localVolumeGain,
                         onValueChange = { g -> manager.setParticipantVolume(inspectedPeer.onionAddress, g) },
-                        valueRange = 0f..2f,
+                        valueRange = 0f..GroupCallAudioMixer.MAX_SAFE_PEER_VOLUME_GAIN,
                         colors = SliderDefaults.colors(
                             thumbColor = GrpEmerald,
                             activeTrackColor = GrpEmerald,

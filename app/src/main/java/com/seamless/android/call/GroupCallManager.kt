@@ -1162,7 +1162,7 @@ class GroupCallManager private constructor(private val context: Context) {
 
     fun setParticipantVolume(onionAddress: String, gain: Float) {
         val canon = canonical(onionAddress)
-        val clamped = gain.coerceIn(0f, 2.0f)
+        val clamped = gain.coerceIn(0f, GroupCallAudioMixer.MAX_SAFE_PEER_VOLUME_GAIN)
         val peer = peersByOnion[canon] ?: return
         peer.localVolumeGain = clamped
         audioMixer?.setPeerVolumeGain(peer.senderTag4, clamped)
@@ -1740,6 +1740,13 @@ class GroupCallManager private constructor(private val context: Context) {
             originPeer.verifiedUdpEndpoint = fromUdpEndpoint
             originPeer.lastUdpVerifiedAtMs = originPeer.lastSeenAtMs
             audioMixer?.updatePeerTransport(header.senderTag4, true)
+        } else if (
+            current.forceTorOnly ||
+            originPeer.verifiedUdpEndpoint == null ||
+            (originPeer.lastSeenAtMs - originPeer.lastUdpVerifiedAtMs) > DIRECT_UDP_STALE_MS
+        ) {
+            // Do not keep a stale 20 ms direct-jitter profile after this peer falls back to Tor.
+            audioMixer?.updatePeerTransport(header.senderTag4, false)
         }
 
         // Zero-Knowledge SFU Relay: forward raw encrypted SFrame untouched when acting as Hub!
@@ -2133,6 +2140,7 @@ class GroupCallManager private constructor(private val context: Context) {
             val isDirect = !current.forceTorOnly &&
                 p.verifiedUdpEndpoint != null &&
                 (now - p.lastUdpVerifiedAtMs) <= DIRECT_UDP_STALE_MS
+            audioMixer?.updatePeerTransport(p.senderTag4, isDirect)
             if (isDirect) directCount++ else torCount++
             if (p.rttMs > 0) rttSamples.add(p.rttMs)
             val hasKey = crypto.hasKeyForPeer(p.onionAddress, crypto.currentEpoch)

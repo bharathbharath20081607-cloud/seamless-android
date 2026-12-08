@@ -1181,6 +1181,9 @@ class CallAudioEngine(
  * Self-contained 4-bit IMA-ADPCM Speech Codec.
  */
 object ImaAdpcmCodec {
+    const val HEADER_BYTES = 4
+    const val P2P_ENCODED_BYTES = HEADER_BYTES + (CallAudioEngine.P2P_SAMPLES_PER_FRAME / 2)
+    const val TOR_ENCODED_BYTES = HEADER_BYTES + (CallAudioEngine.TOR_SAMPLES_PER_FRAME / 2)
     private val INDEX_TABLE = intArrayOf(
         -1, -1, -1, -1, 2, 4, 6, 8,
         -1, -1, -1, -1, 2, 4, 6, 8
@@ -1202,6 +1205,10 @@ object ImaAdpcmCodec {
         val samples: ShortArray,
         val voiceLevel: Float
     )
+
+    /** Only the two negotiated call frame durations may reach the decoder. */
+    fun isSupportedVoiceFrame(data: ByteArray): Boolean =
+        data.size == P2P_ENCODED_BYTES || data.size == TOR_ENCODED_BYTES
 
     class Encoder {
         private var predictor = 0
@@ -1270,7 +1277,7 @@ object ImaAdpcmCodec {
     }
 
     fun decode(data: ByteArray): DecodedFrame? {
-        if (data.size < 6) return null
+        if (!isSupportedVoiceFrame(data)) return null
         var predictor = ((data[0].toInt() shl 8) or (data[1].toInt() and 0xFF)).toShort().toInt()
         var stepIndex = (data[2].toInt() and 0xFF).coerceIn(0, 88)
         val levelByte = data[3].toInt() and 0xFF

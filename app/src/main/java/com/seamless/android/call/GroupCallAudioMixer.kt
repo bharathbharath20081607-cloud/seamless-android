@@ -45,7 +45,7 @@ import kotlin.math.sqrt
  *   128-slot multipath deduplication, 2D Burst-FEC recovery, adaptive jitter buffering,
  *   pitch-preserving WSOLA time-scale compression, and pitch-matched autocorrelation PLC.
  * - Hysteresis VAD + 6-byte DTX comfort-noise suppression cuts idle uplink bandwidth by >90%.
- * - Active-Top-4 Float32 summing + Padé soft-knee limiter prevents clipping when multiple peers speak.
+ * - Active-Top-4 Float32 summing + monotonic soft-knee limiter prevents clipping when multiple peers speak.
  */
 class GroupCallAudioMixer(
     private val context: Context,
@@ -60,6 +60,7 @@ class GroupCallAudioMixer(
         const val SAMPLES_PER_FRAME = CallAudioEngine.TOR_SAMPLES_PER_FRAME // 640 samples
         const val P2P_SAMPLES_PER_FRAME = CallAudioEngine.P2P_SAMPLES_PER_FRAME // 320 samples (20ms)
         const val MAX_ACTIVE_MIX_SPEAKERS = 4
+        const val MAX_SAFE_PEER_VOLUME_GAIN = 1.25f
 
         private const val DEDUP_WINDOW_SIZE = 128
         private const val DEDUP_WINDOW_MASK = DEDUP_WINDOW_SIZE - 1
@@ -75,7 +76,11 @@ class GroupCallAudioMixer(
          *
          * - Ranks active speaker buffers by RMS energy and mixes up to [maxActiveSpeakers] streams.
          * - Below soft knee (|x| <= 0.72 FS): strictly unity gain (single speaker preserves full dynamics).
-         * - Above knee (|x| > 0.72 FS): smooth rational Padé saturation curve strictly bounded to [-32767, 32767].
+         * - Above knee (|x| > 0.72 FS): a monotonic rational saturator stays bounded to [-32767, 32767].
+         *
+         * The curve deliberately has a unit slope at the knee and can never fold back on itself.
+         * That avoids the loud, metallic distortion a non-monotonic limiter can create when several
+         * participants speak at the same time.
          */
         fun mixActiveFramesSoftLimited(
             frames: List<ShortArray>,
@@ -92,13 +97,13 @@ class GroupCallAudioMixer(
 
             val indexedSelected: List<Pair<ShortArray, Float>> = if (frames.size <= maxActiveSpeakers) {
                 frames.mapIndexed { idx, buf ->
-                    val g = (gains?.getOrNull(idx) ?: 1.0f).coerceIn(0f, 2.0f)
+                    val g = (gains?.getOrNull(idx) ?: 1.0f).coerceIn(0f, MAX_SAFE_PEER_VOLUME_GAIN)
                     buf to g
                 }
             } else {
                 frames
                     .mapIndexed { idx, buf ->
-                        val g = (gains?.getOrNull(idx) ?: 1.0f).coerceIn(0f, 2.0f)
+                        val g = (gains?.getOrNull(idx) ?: 1.0f).coerceIn(0f, MAX_SAFE_PEER_VOLUME_GAIN)
                         val weightedRms = computeFrameRms(buf, min(sampleCount, buf.size)) * g
                         Triple(buf, g, weightedRms)
                     }
@@ -123,8 +128,10 @@ class GroupCallAudioMixer(
                 val shaped = if (mag <= knee) {
                     sum
                 } else {
-                    val u = (mag - knee) / headroom
-                    val comp = knee + headroom * (u / (1.0f + u + 0.48f * u * u))
+                    val over = mag - knee
+                    // f(over) = knee + headroom * over / (headroom + over)
+                    // It is continuous, has slope 1.0 at the knee, and is strictly increasing.
+                    val comp = knee + headroom * (over / (headroom + over))
                     if (sum >= 0f) comp else -comp
                 }
                 outBuffer[i] = (shaped * 32767f).toInt().coerceIn(-32767, 32767).toShort()
@@ -188,15 +195,20 @@ class GroupCallAudioMixer(
                 voiceLevel *= 0.65f
                 return
             }
+            if (!ImaAdpcmCodec.isSupportedVoiceFrame(payload)) return
             enqueueVoiceLocked(seq, timestampMs, payload)
             for ((recSeq, recPayload) in fecDecoder.onVoiceFrameMulti(seq, payload)) {
-                enqueueVoiceLocked(recSeq, timestampMs, recPayload)
+                if (ImaAdpcmCodec.isSupportedVoiceFrame(recPayload)) {
+                    enqueueVoiceLocked(recSeq, timestampMs, recPayload)
+                }
             }
         }
 
         fun onFecPacket(timestampMs: Long, fecPayload: ByteArray) {
             for ((recSeq, recPayload) in fecDecoder.onFecPacketMulti(fecPayload)) {
-                enqueueVoiceLocked(recSeq, timestampMs, recPayload)
+                if (ImaAdpcmCodec.isSupportedVoiceFrame(recPayload)) {
+                    enqueueVoiceLocked(recSeq, timestampMs, recPayload)
+                }
             }
         }
 
@@ -342,6 +354,16 @@ class GroupCallAudioMixer(
             consecutivePlc = 0
             hasLastGoodPcm = false
             voiceLevel = 0f
+            appliedVolumeGain = 1.0f
+        }
+
+        @Volatile var appliedVolumeGain: Float = 1.0f
+
+        fun smoothedVolumeGain(targetGain: Float): Float {
+            val safeTarget = targetGain.coerceIn(0f, MAX_SAFE_PEER_VOLUME_GAIN)
+            // A 20 ms mixer tick reaches a new volume smoothly, avoiding clicks from abrupt changes.
+            appliedVolumeGain += (safeTarget - appliedVolumeGain) * 0.28f
+            return appliedVolumeGain
         }
     }
 
@@ -503,7 +525,7 @@ class GroupCallAudioMixer(
     }
 
     fun setPeerVolumeGain(senderTag4: Int, gain: Float) {
-        val clamped = gain.coerceIn(0f, 2.0f)
+        val clamped = gain.coerceIn(0f, MAX_SAFE_PEER_VOLUME_GAIN)
         if (clamped == 1.0f) peerVolumeGains.remove(senderTag4)
         else peerVolumeGains[senderTag4] = clamped
     }
@@ -655,7 +677,7 @@ class GroupCallAudioMixer(
                     val pcm = stream.pullNextFrame()
                     if (pcm != null) {
                         activeFrames.add(pcm)
-                        activeGains.add(getPeerVolumeGain(tag))
+                        activeGains.add(stream.smoothedVolumeGain(getPeerVolumeGain(tag)))
                     }
                     levelMap[tag] = stream.voiceLevel
                 }

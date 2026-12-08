@@ -5,6 +5,7 @@ import com.seamless.android.call.CallFluxFec
 import com.seamless.android.call.CallVideoEngine
 import com.seamless.android.call.GroupCallAudioMixer
 import com.seamless.android.call.GroupCallManager
+import com.seamless.android.call.ImaAdpcmCodec
 import com.seamless.android.crypto.AegisGroupCallCrypto
 import com.seamless.android.net.ChronoDagGroupSync
 import com.seamless.android.net.OnionMessageProtocol
@@ -194,6 +195,36 @@ class TorGroupCallTest {
     }
 
     @Test
+    fun multiSpeakerLimiter_isMonotonicAndNeverFoldsLoudOverlappingSpeech() {
+        val levels = listOf(2_000, 8_000, 16_000, 24_000, 30_000)
+        var previous = 0
+        for (level in levels) {
+            val output = GroupCallAudioMixer.mixActiveFramesSoftLimited(
+                frames = List(4) { shortArrayOf(level.toShort()) },
+                sampleCount = 1,
+                gains = List(4) { GroupCallAudioMixer.MAX_SAFE_PEER_VOLUME_GAIN }
+            )[0].toInt()
+            assertTrue("A louder overlap must not produce a quieter output", output >= previous)
+            assertTrue("Limiter output must remain inside Int16 range", output in 0..32767)
+            previous = output
+        }
+    }
+
+    @Test
+    fun adpcmDecoder_acceptsOnlyNegotiated20Or40MillisecondFrames() {
+        val encoder = ImaAdpcmCodec.Encoder()
+        val direct = encoder.encode(ShortArray(320) { 1_200 }, 320)
+        val tor = encoder.encode(ShortArray(640) { -1_200 }, 640)
+
+        assertEquals(ImaAdpcmCodec.P2P_ENCODED_BYTES, direct.size)
+        assertEquals(ImaAdpcmCodec.TOR_ENCODED_BYTES, tor.size)
+        assertNotNull(ImaAdpcmCodec.decode(direct))
+        assertNotNull(ImaAdpcmCodec.decode(tor))
+        assertNull(ImaAdpcmCodec.decode(ByteArray(6)))
+        assertNull(ImaAdpcmCodec.decode(ByteArray(ImaAdpcmCodec.TOR_ENCODED_BYTES + 1)))
+    }
+
+    @Test
     fun swarmSfuHubElection_deterministicallySelectsLowestRttAndFailsOverToStandby() {
         val candidates = listOf(
             GroupCallManager.Companion.HubCandidateMetrics("peer-tor-slow.onion", 240, 0, true, 100L),
@@ -220,7 +251,7 @@ class TorGroupCallTest {
     }
 
     @Test
-    fun perParticipantVolumeBoost_scalesQuietSpeakerAndNeverClipsAt200Percent() {
+    fun perParticipantVolumeBoost_capsAtSafeLevelAndNeverClips() {
         val sampleCount = 640
         val quietSpeaker = ShortArray(sampleCount) { i ->
             (4_000.0 * sin(2.0 * PI * i / 32.0)).toInt().toShort()
@@ -229,18 +260,18 @@ class TorGroupCallTest {
             (18_000.0 * sin(2.0 * PI * i / 19.0)).toInt().toShort()
         }
 
-        // Gain = 2.0f boosts quietSpeaker to 2x while gain = 0.0f silences silencedSpeaker completely
+        // A request above the safety ceiling is capped while a muted participant stays silent.
         val boostedAndMuted = GroupCallAudioMixer.mixActiveFramesSoftLimited(
             frames = listOf(quietSpeaker, silencedSpeaker),
             sampleCount = sampleCount,
             gains = listOf(2.0f, 0.0f)
         )
         for (i in 0 until sampleCount) {
-            val expected = (quietSpeaker[i].toInt() * 2)
-            assertTrue("Expected boosted sample ~2x, got ${boostedAndMuted[i]} vs $expected", abs(boostedAndMuted[i] - expected) <= 2)
+            val expected = (quietSpeaker[i].toFloat() * GroupCallAudioMixer.MAX_SAFE_PEER_VOLUME_GAIN).toInt()
+            assertTrue("Expected safely capped sample, got ${boostedAndMuted[i]} vs $expected", abs(boostedAndMuted[i] - expected) <= 2)
         }
 
-        // 4 simultaneous hot speakers ALL boosted at 200% (2.0f) must remain bounded within [-32767, 32767]
+        // 4 simultaneous hot speakers with excessive requested gain must remain bounded.
         val hotSpeakers = (0 until 4).map { k ->
             ShortArray(sampleCount) { i ->
                 (28_000.0 * sin(2.0 * PI * i / (20.0 + k))).toInt().toShort()
@@ -252,7 +283,7 @@ class TorGroupCallTest {
             gains = listOf(2.0f, 2.0f, 2.0f, 2.0f)
         )
         for (sample in limitedHot) {
-            assertTrue("200%-boosted 4-speaker mix must never exceed Int16 bounds", abs(sample.toInt()) <= 32767)
+            assertTrue("Safely limited 4-speaker mix must never exceed Int16 bounds", abs(sample.toInt()) <= 32767)
         }
     }
 
